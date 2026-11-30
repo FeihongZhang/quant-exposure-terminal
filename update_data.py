@@ -868,6 +868,14 @@ def build_plain_text_message(payload: dict, mode: str = "alert") -> str:
     return "\n".join(lines)
 
 
+def _format_http_error(exc: Exception) -> str:
+    """脱敏 HTTP 异常输出，避免在公开 CI 日志中泄露含 Webhook/Token 的完整 URL"""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is not None:
+        return f"{type(exc).__name__} (HTTP {status})"
+    return type(exc).__name__
+
+
 def dispatch_channels(payload: dict, mode: str, dry_run: bool = False) -> bool:
     """发送通知到飞书富文本卡片（及可选 Telegram）；返回是否至少有一个通道推送成功"""
     feishu_url = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
@@ -897,9 +905,11 @@ def dispatch_channels(payload: dict, mode: str, dry_run: bool = False) -> bool:
                 print(f"Feishu {mode} card sent successfully.")
                 sent_any = True
             else:
-                print(f"Feishu push returned non-zero code: {resp_json}")
+                err_code = resp_json.get("code", resp_json.get("StatusCode"))
+                err_msg = resp_json.get("msg", resp_json.get("StatusMessage"))
+                print(f"Feishu push returned non-zero code: code={err_code}, msg={err_msg}")
         except Exception as e:
-            print(f"Feishu push failed: {e}")
+            print(f"Feishu push failed: {_format_http_error(e)}")
     else:
         print("FEISHU_WEBHOOK_URL not configured; skipping Feishu push.")
 
@@ -914,7 +924,7 @@ def dispatch_channels(payload: dict, mode: str, dry_run: bool = False) -> bool:
             print(f"Telegram {mode} notification sent successfully.")
             sent_any = True
         except Exception as e:
-            print(f"Telegram push failed: {e}")
+            print(f"Telegram push failed: {_format_http_error(e)}")
 
     return sent_any
 
