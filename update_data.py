@@ -1,5 +1,10 @@
 import os
 import json
+import time
+import hmac
+import base64
+import hashlib
+import argparse
 import shutil
 import tempfile
 
@@ -22,7 +27,22 @@ import requests
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
+TERMINAL_URL = "https://feihongzhang.github.io/quant-exposure-terminal/"
+ALERT_STATE_PATH = os.path.join("data", "alert_state.json")
+BJT = timezone(timedelta(hours=8))
+
+ALERT_CONFIG = {
+    "gross_1d_threshold": 0.20,      # P0: Target Gross 单日变动 >= 20%
+    "gross_5d_threshold": 0.30,      # P0: Target Gross 5日累计变动 >= 30%
+    "s_raw_1d_threshold": 0.25,      # P1: 未平滑 S_raw 单日变动 >= 0.25
+    "s_1d_threshold": 0.12,          # P1: 平滑 S 单日变动 >= 0.12
+    "buffer_near_threshold": 0.12,   # P2: 逼近 15% 调仓缓冲线
+    "cash_rv20_near_enter": 0.42,    # P2: S<0 时 RV20 逼近 45% 全现金触发线
+    "cash_rv20_near_exit": 0.48,     # P2: 全现金模式下 RV20 回落接近 45% 解除线
+    "cash_s_near_exit": -0.05,       # P2: 全现金模式下 S 接近 0 解除线
+}
 
 CONFIG = {
     "model_version": "v3.1",
@@ -294,56 +314,704 @@ def build_radar_snapshot(close: pd.DataFrame, bench_idx: pd.Series) -> dict:
     }
 
 
-def send_notifications(payload: dict):
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_alert_state(path: str = None) -> dict:
+    path = path or ALERT_STATE_PATH
+    default_state = {
+        "last_checked_date": None,
+        "last_alert_date": None,
+        "last_alert_fingerprint": None,
+        "last_heartbeat_week": None,
+        "recent_alerts": [],
+    }
+    if not os.path.exists(path):
+        return default_state
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            default_state.update(data)
+    except Exception as e:
+        print(f"Warning: failed to load {path}, resetting alert state: {e}")
+    return default_state
+
+
+def save_alert_state(state: dict, path: str = None) -> None:
+    path = path or ALERT_STATE_PATH
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def detect_signal_mutations(
+    bt: pd.DataFrame,
+    close: pd.DataFrame,
+    bench_idx: pd.Series,
+    curr_radar: dict,
+) -> dict:
+    """
+    严格对比 T 日与 T-1 日（均基于本次完整回测序列，无状态漂移）的信号状态，
+    输出 P0（必动级）/ P1（变盘级）/ P2（边界预警级）突变清单与对比快照。
+    """
+    curr_ts = bt.index[-1]
+    prev_ts = bt.index[-2] if len(bt) >= 2 else bt.index[-1]
+    curr_row = bt.iloc[-1]
+    prev_row = bt.iloc[-2] if len(bt) >= 2 else bt.iloc[-1]
+    prev_5d_row = bt.iloc[-6] if len(bt) >= 6 else bt.iloc[0]
+
+    prev_radar = build_radar_snapshot(close.loc[:prev_ts], bench_idx.loc[:prev_ts])
+
+    curr_date = curr_ts.strftime("%Y-%m-%d")
+    prev_date = prev_ts.strftime("%Y-%m-%d")
+
+    curr_s = float(curr_row["S"])
+    prev_s = float(prev_row["S"])
+    curr_s_raw = float(curr_row["S_raw"])
+    prev_s_raw = float(prev_row["S_raw"])
+    curr_rv20 = float(curr_row["rv20"])
+    prev_rv20 = float(prev_row["rv20"])
+    curr_cash = bool(curr_row["cash_mode"])
+    prev_cash = bool(prev_row["cash_mode"])
+    curr_exec_net = float(curr_row["exec_net"])
+    prev_exec_net = float(prev_row["exec_net"])
+    curr_target_net = float(curr_row["target_net"])
+    curr_gross = float(curr_row["target_gross"])
+    prev_gross = float(prev_row["target_gross"])
+    prev_5d_gross = float(prev_5d_row["target_gross"])
+
+    curr_regime = get_regime(curr_s, curr_cash)
+    prev_regime = get_regime(prev_s, prev_cash)
+
+    events = []
+
+    # --- P0-1: 全现金模式切换 ---
+    cash_toggled = curr_cash != prev_cash
+    if cash_toggled:
+        if curr_cash:
+            events.append(
+                {
+                    "code": "cash_mode_enter",
+                    "level": "P0",
+                    "title": "全现金避险模式触发",
+                    "detail": (
+                        f"S={curr_s:+.2f} (<0) 且 RV20={curr_rv20:.1%} (>45%)，"
+                        f"强制清仓至 Gross 0.0% / Net 0.0%（昨日 Net {prev_exec_net:+.1%} / Gross {prev_gross:.1%}）"
+                    ),
+                    "direction": "bearish",
+                }
+            )
+        else:
+            events.append(
+                {
+                    "code": "cash_mode_exit",
+                    "level": "P0",
+                    "title": "全现金模式解除（重新开仓）",
+                    "detail": (
+                        f"S={curr_s:+.2f}、RV20={curr_rv20:.1%} 退出极端高波转弱区，"
+                        f"恢复 Exec Net {curr_exec_net:+.1%} / Target Gross {curr_gross:.1%}"
+                    ),
+                    "direction": "bullish",
+                }
+            )
+
+    # --- P0-2: 正式触发调仓（突破 15% 缓冲或全现金强制归零/恢复） ---
+    delta_net = curr_exec_net - prev_exec_net
+    if abs(delta_net) >= 1e-6:
+        action_title = "正式触发加仓" if delta_net > 0 else "正式触发减仓"
+        events.append(
+            {
+                "code": "exec_net_rebalance",
+                "level": "P0",
+                "title": action_title,
+                "detail": (
+                    f"Exec Net {prev_exec_net:+.1%} → {curr_exec_net:+.1%}（变动 {delta_net:+.1%}，"
+                    f"原始目标 {curr_target_net:+.1%}）"
+                ),
+                "direction": "bullish" if delta_net > 0 else "bearish",
+            }
+        )
+
+    # --- P0-3: 目标总敞口大幅变动（非全现金切换时独立监测） ---
+    delta_gross_1d = curr_gross - prev_gross
+    delta_gross_5d = curr_gross - prev_5d_gross
+    if not cash_toggled:
+        if abs(delta_gross_1d) >= ALERT_CONFIG["gross_1d_threshold"]:
+            events.append(
+                {
+                    "code": "gross_shift_1d",
+                    "level": "P0",
+                    "title": "目标杠杆单日大幅变动",
+                    "detail": (
+                        f"Target Gross {prev_gross:.1%} → {curr_gross:.1%}（单日 {delta_gross_1d:+.1%}，"
+                        f"RV20 {prev_rv20:.1%} → {curr_rv20:.1%}）"
+                    ),
+                    "direction": "bullish" if delta_gross_1d > 0 else "bearish",
+                }
+            )
+        elif abs(delta_gross_5d) >= ALERT_CONFIG["gross_5d_threshold"]:
+            events.append(
+                {
+                    "code": "gross_shift_5d",
+                    "level": "P0",
+                    "title": "目标杠杆 5 日累计大幅调整",
+                    "detail": (
+                        f"Target Gross 近 5 日 {prev_5d_gross:.1%} → {curr_gross:.1%}（累计 {delta_gross_5d:+.1%}，"
+                        f"当前 RV20 {curr_rv20:.1%}）"
+                    ),
+                    "direction": "bullish" if delta_gross_5d > 0 else "bearish",
+                }
+            )
+
+    # --- P1-4: 市场状态（Regime）区间跃迁 ---
+    if not cash_toggled and curr_regime["label"] != prev_regime["label"]:
+        events.append(
+            {
+                "code": "regime_change",
+                "level": "P1",
+                "title": "市场状态区间跃迁",
+                "detail": (
+                    f"{prev_regime['label']} → {curr_regime['label']}（S: {prev_s:+.2f} → {curr_s:+.2f}）"
+                ),
+                "direction": "bullish" if curr_s > prev_s else "bearish",
+            }
+        )
+
+    # --- P1-5: 信用利差辅助雷达变灯 ---
+    prev_cr = prev_radar["credit"]
+    curr_cr = curr_radar["credit"]
+    if curr_cr["level"] != prev_cr["level"]:
+        cr_dir = "bullish" if curr_cr["level"] == "ok" else ("bearish" if curr_cr["level"] == "danger" else "neutral")
+        events.append(
+            {
+                "code": f"credit_radar_{prev_cr['level']}_to_{curr_cr['level']}",
+                "level": "P1",
+                "title": "信用利差雷达变灯",
+                "detail": (
+                    f"{prev_cr['label']} → {curr_cr['label']}（偏离120D: {prev_cr['dev_pct']:+.2%} → {curr_cr['dev_pct']:+.2%}）"
+                ),
+                "direction": cr_dir,
+            }
+        )
+
+    # --- P1-6: VIX 期限结构辅助雷达变灯 ---
+    prev_vt = prev_radar["vix_term"]
+    curr_vt = curr_radar["vix_term"]
+    if curr_vt["level"] != prev_vt["level"]:
+        p_ratio = f"{prev_vt['ratio']:.3f}" if prev_vt["ratio"] is not None else "--"
+        c_ratio = f"{curr_vt['ratio']:.3f}" if curr_vt["ratio"] is not None else "--"
+        vt_dir = "bullish" if curr_vt["level"] == "ok" else ("bearish" if curr_vt["level"] == "danger" else "neutral")
+        events.append(
+            {
+                "code": f"vix_radar_{prev_vt['level']}_to_{curr_vt['level']}",
+                "level": "P1",
+                "title": "VIX 期限结构雷达变灯",
+                "detail": f"{prev_vt['label']} → {curr_vt['label']}（VIX/VIX3M: {p_ratio} → {c_ratio}）",
+                "direction": vt_dir,
+            }
+        )
+
+    # --- P1-7: 单日动量剧震 ---
+    delta_s_raw = curr_s_raw - prev_s_raw
+    delta_s = curr_s - prev_s
+    if (
+        abs(delta_s_raw) >= ALERT_CONFIG["s_raw_1d_threshold"]
+        or abs(delta_s) >= ALERT_CONFIG["s_1d_threshold"]
+    ):
+        events.append(
+            {
+                "code": "momentum_shock",
+                "level": "P1",
+                "title": "单日动量剧烈波动",
+                "detail": (
+                    f"未平滑 S_raw {prev_s_raw:+.2f} → {curr_s_raw:+.2f} ({delta_s_raw:+.2f})；"
+                    f"平滑 S {prev_s:+.2f} → {curr_s:+.2f} ({delta_s:+.2f})"
+                ),
+                "direction": "bullish" if delta_s_raw > 0 else "bearish",
+            }
+        )
+
+    # --- P2-8: 逼近 15% 调仓缓冲线（前瞻预警） ---
+    net_gap = curr_target_net - curr_exec_net
+    if (
+        not curr_cash
+        and abs(delta_net) < 1e-6
+        and abs(net_gap) >= ALERT_CONFIG["buffer_near_threshold"]
+    ):
+        events.append(
+            {
+                "code": "buffer_proximity",
+                "level": "P2",
+                "title": "逼近 15% 调仓缓冲线",
+                "detail": (
+                    f"目标 Net {curr_target_net:+.1%} vs 执行 Net {curr_exec_net:+.1%}（偏离 {net_gap:+.1%}，"
+                    f"距触发调仓仅差 {max(0.0, CONFIG['rebalance_buffer'] - abs(net_gap)):.1%}）"
+                ),
+                "direction": "bullish" if net_gap > 0 else "bearish",
+            }
+        )
+
+    # --- P2-9: 逼近全现金模式边界 ---
+    if (
+        not curr_cash
+        and curr_s < 0
+        and ALERT_CONFIG["cash_rv20_near_enter"] <= curr_rv20 <= CONFIG["cash_mode_rv20"]
+    ):
+        events.append(
+            {
+                "code": "cash_mode_near_enter",
+                "level": "P2",
+                "title": "逼近全现金避险触发线",
+                "detail": f"当前 S={curr_s:+.2f} (<0) 且 RV20={curr_rv20:.1%}，接近 45.0% 全现金触发阈值",
+                "direction": "bearish",
+            }
+        )
+    elif curr_cash and (
+        curr_rv20 <= ALERT_CONFIG["cash_rv20_near_exit"]
+        or curr_s >= ALERT_CONFIG["cash_s_near_exit"]
+    ):
+        events.append(
+            {
+                "code": "cash_mode_near_exit",
+                "level": "P2",
+                "title": "逼近解除全现金模式",
+                "detail": (
+                    f"当前 S={curr_s:+.2f} / RV20={curr_rv20:.1%}，"
+                    f"接近退出全现金观望（需 S≥0 或 RV20≤45.0%）"
+                ),
+                "direction": "bullish",
+            }
+        )
+
+    level_rank = {"P0": 3, "P1": 2, "P2": 1}
+    highest_level = "NONE"
+    for ev in events:
+        if highest_level == "NONE" or level_rank[ev["level"]] > level_rank[highest_level]:
+            highest_level = ev["level"]
+
+    notify_p2 = _env_flag("NOTIFY_P2", default=False)
+    actionable_levels = {"P0", "P1", "P2"} if notify_p2 else {"P0", "P1"}
+    actionable_events = [e for e in events if e["level"] in actionable_levels]
+
+    fp_payload = {
+        "date": curr_date,
+        "events": sorted(f"{e['level']}:{e['code']}" for e in actionable_events),
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(fp_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+
+    return {
+        "date": curr_date,
+        "prev_date": prev_date,
+        "highest_level": highest_level,
+        "has_mutation": len(actionable_events) > 0,
+        "event_count": len(events),
+        "actionable_count": len(actionable_events),
+        "fingerprint": fingerprint,
+        "events": events,
+        "prev_snapshot": {
+            "date": prev_date,
+            "S": round(prev_s, 3),
+            "S_raw": round(prev_s_raw, 3),
+            "scores": {
+                "trend": round(float(prev_row["score_trend"]), 3),
+                "lead": round(float(prev_row["score_lead"]), 3),
+            },
+            "exec_net": round(prev_exec_net, 4),
+            "target_gross": round(prev_gross, 4),
+            "realized_vol_20d": round(prev_rv20, 4),
+            "cash_mode": prev_cash,
+            "regime_label": prev_regime["label"],
+            "credit_level": prev_cr["level"],
+            "credit_dev_pct": prev_cr["dev_pct"],
+            "vix_term_level": prev_vt["level"],
+            "vix_term_ratio": prev_vt["ratio"],
+        },
+    }
+
+
+def _sign_feishu_payload(body: dict, secret: str) -> dict:
+    """飞书自定义机器人开启「签名校验」时自动生成 timestamp + sign"""
+    if not secret:
+        return body
+    timestamp = str(int(time.time()))
+    string_to_sign = f"{timestamp}\n{secret}"
+    hmac_code = hmac.new(
+        string_to_sign.encode("utf-8"), digestmod=hashlib.sha256
+    ).digest()
+    signed = dict(body)
+    signed["timestamp"] = timestamp
+    signed["sign"] = base64.b64encode(hmac_code).decode("utf-8")
+    return signed
+
+
+def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
+    """构建飞书富文本交互卡片（支持 P0/P1 信号突变、周六心跳周报、通道测试）"""
     latest = payload["latest"]
     radar = payload["radar"]
+    monitor = payload["signal_monitor"]
+    prev = monitor["prev_snapshot"]
+    events = monitor["events"]
+    highest = monitor["highest_level"]
+
+    cr = radar["credit"]
+    vt = radar["vix_term"]
+    vt_str = f"{vt['ratio']:.3f}" if vt["ratio"] is not None else "--"
+    prev_vt_str = f"{prev['vix_term_ratio']:.3f}" if prev["vix_term_ratio"] is not None else "--"
+
+    if mode == "test":
+        title = f"🧪 [测试卡片] Tech/AI 量化敞口信号告警通道 ({latest['date']})"
+        template = "turquoise"
+    elif mode == "heartbeat":
+        title = f"📡 [周报心跳] Tech/AI 量化敞口监测正常运行 ({latest['date']})"
+        template = "blue"
+    elif highest == "P0":
+        p0_dirs = {e["direction"] for e in events if e["level"] == "P0"}
+        template = "green" if p0_dirs == {"bullish"} else "red"
+        title = f"🚨 [P0 信号突变] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
+    else:
+        title = f"⚠️ [P1 信号变盘] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
+        template = "orange"
+
+    level_icon = {"P0": "🔴", "P1": "🟠", "P2": "🟡"}
+    if events:
+        event_lines = [
+            f"{level_icon.get(e['level'], '•')} **[{e['level']}] {e['title']}**：{e['detail']}"
+            for e in events
+        ]
+        events_md = "**【触发事件】**\n" + "\n".join(event_lines)
+    elif mode == "test":
+        events_md = (
+            "**【通道验证】**\n"
+            "✅ 飞书 Webhook 与富文本卡片渲染正常。以下展示最新交易日实盘状态快照："
+        )
+    else:
+        events_md = (
+            "**【本周状态】**\n"
+            "✅ 本周监控脚本运行正常，最近交易日无新增 P0/P1 信号突变，保持现有敞口纪律即可。"
+        )
+
+    regime_diff = (
+        f"{prev['regime_label']} → **{latest['regime']['label']}**"
+        if prev["regime_label"] != latest["regime"]["label"]
+        else f"**{latest['regime']['label']}**（维持）"
+    )
+    net_diff = (
+        f"{prev['exec_net']:+.1%} → **{latest['exec_net']:+.1%}**"
+        if abs(prev["exec_net"] - latest["exec_net"]) >= 1e-6
+        else f"**{latest['exec_net']:+.1%}**（原始 {latest['target_net']:+.1%}）"
+    )
+    gross_diff = (
+        f"{prev['target_gross']:.1%} → **{latest['target_gross']:.1%}**"
+        if abs(prev["target_gross"] - latest["target_gross"]) >= 0.005
+        else f"**{latest['target_gross']:.1%}**"
+    )
+
+    elements = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": events_md}},
+        {"tag": "hr"},
+        {
+            "tag": "div",
+            "fields": [
+                {
+                    "is_short": False,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": f"**市场状态（{prev['date']} → {latest['date']}）**\n{regime_diff}",
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": (
+                            f"**综合共识得分 S**\n"
+                            f"{prev['S']:+.2f} → **{latest['S']:+.2f}**（未平滑 {latest['S_raw']:+.2f}）"
+                        ),
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": (
+                            f"**因子拆解**\n"
+                            f"长期趋势 {latest['scores']['trend']:+.2f} ｜ 相对标普 {latest['scores']['lead']:+.2f}"
+                        ),
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": f"**🎯 Exec Net**\n{net_diff}",
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": f"**⚖️ Target Gross（RV20 {latest['realized_vol_20d']:.1%}）**\n{gross_diff}",
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": (
+                            f"**📌 参考配比**\n"
+                            f"Long {latest['target_long']:.1%} / Short {latest['target_short']:.1%}"
+                        ),
+                    },
+                },
+                {
+                    "is_short": True,
+                    "text": {
+                        "tag": "lark_md",
+                        "content": f"**QQQ / VIX**\n{latest['qqq_price']:.2f} / {latest['vix']:.2f}",
+                    },
+                },
+            ],
+        },
+        {"tag": "hr"},
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": (
+                    f"**🛰 独立辅助雷达**\n"
+                    f"• 信用利差偏离120D：`{prev['credit_dev_pct']:+.2%}` → **`{cr['dev_pct']:+.2%}`**（{cr['label']}）\n"
+                    f"• VIX / VIX3M：`{prev_vt_str}` → **`{vt_str}`**（{vt['label']}）\n"
+                    f"**💡 操作指引**：{latest['regime']['action']}"
+                ),
+            },
+        },
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "打开量化敞口终端查看图表"},
+                    "type": "primary",
+                    "url": TERMINAL_URL,
+                }
+            ],
+        },
+        {
+            "tag": "note",
+            "elements": [
+                {
+                    "tag": "plain_text",
+                    "content": f"Model {CONFIG['model_version']} | Updated {payload['updated_at_utc']} | GitHub Cloud Sentinel",
+                }
+            ],
+        },
+    ]
+
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "template": template,
+                "title": {"tag": "plain_text", "content": title},
+            },
+            "elements": elements,
+        },
+    }
+
+
+def build_plain_text_message(payload: dict, mode: str = "alert") -> str:
+    latest = payload["latest"]
+    radar = payload["radar"]
+    monitor = payload["signal_monitor"]
+    prev = monitor["prev_snapshot"]
+    events = monitor["events"]
     vt = radar["vix_term"]
     cr = radar["credit"]
     vt_str = f"{vt['ratio']:.3f}" if vt["ratio"] is not None else "--"
 
-    msg = (
-        f"📊 科技/AI 量化敞口日报 {CONFIG['model_version']} 极简共识版 ({latest['date']})\n"
-        f"状态：{latest['regime']['label']}\n"
-        f"综合共识得分 S：{latest['S']:+.2f}\n"
-        f"• 科技长期趋势 (65%): {latest['scores']['trend']:+.2f}\n"
-        f"• 科技相对标普 (35%): {latest['scores']['lead']:+.2f}\n"
-        f"——————————————\n"
-        f"🎯 Target Net：{latest['exec_net']:+.1%}（原始 {latest['target_net']:+.1%}）\n"
-        f"⚖️ Target Gross：{latest['target_gross']:.1%}（20D 波动 {latest['realized_vol_20d']:.1%}）\n"
-        f"📌 参考配比：Long {latest['target_long']:.1%} / Short {latest['target_short']:.1%}\n"
-        f"——————————————\n"
-        f"🛰 辅助雷达（参考）：\n"
-        f"• 信用利差偏离120D: {cr['dev_pct']:+.2%} ({cr['label']})\n"
-        f"• VIX/VIX3M: {vt_str} ({vt['label']})"
-    )
+    if mode == "test":
+        header = f"🧪 [测试推送] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
+    elif mode == "heartbeat":
+        header = f"📡 [周报心跳] Tech/AI 量化敞口监测正常运行 ({latest['date']})"
+    else:
+        header = f"🚨 [{monitor['highest_level']} 信号突变] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
 
-    tg_token = os.getenv("TELEGRAM_BOT_TOKEN")
-    tg_chat = os.getenv("TELEGRAM_CHAT_ID")
+    lines = [header]
+    if events:
+        lines.append("【触发事件】")
+        for e in events:
+            lines.append(f"• [{e['level']}] {e['title']}：{e['detail']}")
+    elif mode == "heartbeat":
+        lines.append("• 本周无新增 P0/P1 信号突变，监控链路正常。")
+    lines.extend(
+        [
+            "——————————————",
+            f"状态：{prev['regime_label']} → {latest['regime']['label']}",
+            f"综合共识得分 S：{prev['S']:+.2f} → {latest['S']:+.2f}（趋势 {latest['scores']['trend']:+.2f} / 相对 {latest['scores']['lead']:+.2f}）",
+            f"🎯 Exec Net：{prev['exec_net']:+.1%} → {latest['exec_net']:+.1%}（原始 {latest['target_net']:+.1%}）",
+            f"⚖️ Target Gross：{prev['target_gross']:.1%} → {latest['target_gross']:.1%}（RV20 {latest['realized_vol_20d']:.1%}）",
+            f"📌 参考配比：Long {latest['target_long']:.1%} / Short {latest['target_short']:.1%}",
+            "——————————————",
+            f"🛰 信用利差偏离120D: {cr['dev_pct']:+.2%} ({cr['label']})",
+            f"🛰 VIX/VIX3M: {vt_str} ({vt['label']})",
+            f"🔗 终端看板：{TERMINAL_URL}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def dispatch_channels(payload: dict, mode: str, dry_run: bool = False) -> bool:
+    """发送通知到飞书富文本卡片（及可选 Telegram）；返回是否至少有一个通道推送成功"""
+    feishu_url = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
+    feishu_secret = os.getenv("FEISHU_WEBHOOK_SECRET", "").strip()
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+    feishu_body = build_feishu_card(payload, mode=mode)
+    plain_msg = build_plain_text_message(payload, mode=mode)
+
+    if dry_run:
+        print(f"\n=== [DRY RUN] Notification mode={mode} ===")
+        print(plain_msg)
+        print("=== [DRY RUN] Feishu Card JSON ===")
+        print(json.dumps(feishu_body, ensure_ascii=False, indent=2))
+        return True
+
+    sent_any = False
+
+    if feishu_url:
+        try:
+            signed_body = _sign_feishu_payload(feishu_body, feishu_secret)
+            resp = requests.post(feishu_url, json=signed_body, timeout=15)
+            resp.raise_for_status()
+            resp_json = resp.json() if resp.content else {}
+            if resp_json.get("code", 0) == 0 or resp_json.get("StatusCode", 0) == 0:
+                print(f"Feishu {mode} card sent successfully.")
+                sent_any = True
+            else:
+                print(f"Feishu push returned non-zero code: {resp_json}")
+        except Exception as e:
+            print(f"Feishu push failed: {e}")
+    else:
+        print("FEISHU_WEBHOOK_URL not configured; skipping Feishu push.")
+
     if tg_token and tg_chat:
         try:
-            requests.post(
+            resp = requests.post(
                 f"https://api.telegram.org/bot{tg_token}/sendMessage",
-                json={"chat_id": tg_chat, "text": msg},
-                timeout=10,
+                json={"chat_id": tg_chat, "text": plain_msg},
+                timeout=15,
             )
-            print("Telegram notification sent.")
+            resp.raise_for_status()
+            print(f"Telegram {mode} notification sent successfully.")
+            sent_any = True
         except Exception as e:
             print(f"Telegram push failed: {e}")
 
-    feishu_url = os.getenv("FEISHU_WEBHOOK_URL")
-    if feishu_url:
-        try:
-            requests.post(
-                feishu_url,
-                json={"msg_type": "text", "content": {"text": msg}},
-                timeout=10,
+    return sent_any
+
+
+def send_notifications(
+    payload: dict,
+    test_alert: bool = False,
+    force_notify: bool = False,
+    force_heartbeat: bool = False,
+    dry_run: bool = False,
+):
+    """事件驱动通知调度：P0/P1 突变立即推送（幂等防重）+ 周六心跳周报 + 测试模式"""
+    state = load_alert_state()
+    monitor = payload["signal_monitor"]
+    latest_date = monitor["date"]
+    fingerprint = monitor["fingerprint"]
+
+    now_bjt = datetime.now(BJT)
+    iso_year, iso_week, _ = now_bjt.isocalendar()
+    current_week_key = f"{iso_year}-W{iso_week:02d}"
+    is_saturday_bjt = now_bjt.weekday() == 5
+
+    state["last_checked_date"] = latest_date
+
+    # 1. 测试通道模式（不污染去重状态）
+    if test_alert:
+        print("Running in TEST_ALERT mode: dispatching test card...")
+        dispatch_channels(payload, mode="test", dry_run=dry_run)
+        return
+
+    # 2. P0/P1 信号突变推送（幂等去重）
+    if monitor["has_mutation"]:
+        already_sent = (
+            state.get("last_alert_date") == latest_date
+            and state.get("last_alert_fingerprint") == fingerprint
+        )
+        # 始终记录审计日志（按 date+fingerprint 去重）
+        recent = state.get("recent_alerts", [])
+        if not any(
+            r.get("date") == latest_date and r.get("fingerprint") == fingerprint
+            for r in recent
+        ):
+            recent.append(
+                {
+                    "date": latest_date,
+                    "highest_level": monitor["highest_level"],
+                    "fingerprint": fingerprint,
+                    "events": [
+                        {"level": e["level"], "code": e["code"], "title": e["title"]}
+                        for e in monitor["events"]
+                    ],
+                }
             )
-            print("Feishu notification sent.")
-        except Exception as e:
-            print(f"Feishu push failed: {e}")
+            state["recent_alerts"] = recent[-30:]
+
+        if already_sent and not force_notify:
+            print(
+                f"Signal mutation on {latest_date} (fp={fingerprint}) already alerted; skipping duplicate push."
+            )
+        else:
+            print(
+                f"Detected {monitor['highest_level']} signal mutation on {latest_date} "
+                f"({monitor['actionable_count']} actionable event(s)); dispatching alert..."
+            )
+            if dispatch_channels(payload, mode="alert", dry_run=dry_run) and not dry_run:
+                state["last_alert_date"] = latest_date
+                state["last_alert_fingerprint"] = fingerprint
+        if not dry_run:
+            save_alert_state(state)
+        return
+
+    # 3. 周六早间心跳周报（确认云端哨兵存活）
+    if is_saturday_bjt or force_heartbeat:
+        if state.get("last_heartbeat_week") == current_week_key and not force_notify:
+            print(f"Weekly heartbeat for {current_week_key} already sent; skipping.")
+        else:
+            print(f"Dispatching weekly Saturday heartbeat for {current_week_key}...")
+            if dispatch_channels(payload, mode="heartbeat", dry_run=dry_run) and not dry_run:
+                state["last_heartbeat_week"] = current_week_key
+        if not dry_run:
+            save_alert_state(state)
+        return
+
+    # 4. 平静交易日：静默不打扰
+    print(
+        f"No actionable signal mutation on {latest_date} (highest={monitor['highest_level']}); staying silent."
+    )
+    if not dry_run:
+        save_alert_state(state)
 
 
-def main():
+def main(
+    test_alert: bool = False,
+    force_notify: bool = False,
+    force_heartbeat: bool = False,
+    dry_run_alerts: bool = False,
+):
     close = download_close_data(CORE_TICKERS, AUX_TICKERS, CONFIG["start_date"])
 
     ret_qqq = close["QQQ"].pct_change().fillna(0)
@@ -417,6 +1085,7 @@ def main():
     # ==========================================
     # 回测引擎（200 日均线预热后，严格 T-1 信号执行 T 日收益）
     # ==========================================
+    df["rv20"] = rv20
     df["ma200_ready"] = ma200
     bt = df.dropna().copy()
     bt["bench_ret"] = ret_bench.loc[bt.index]
@@ -468,6 +1137,7 @@ def main():
 
     major_events = extract_major_rebalances(bt, threshold=0.25, cooldown_days=20)
     radar_snapshot = build_radar_snapshot(close, bench_idx)
+    signal_monitor = detect_signal_mutations(bt, close, bench_idx, radar_snapshot)
 
     bt_oos = bt.loc["2016-01-01":]
     oos_metrics = {
@@ -555,6 +1225,7 @@ def main():
             "regime": get_regime(float(latest_row["S"]), bool(latest_row["cash_mode"])),
         },
         "radar": radar_snapshot,
+        "signal_monitor": signal_monitor,
         "metrics": metrics_obj,
         "oos_metrics": oos_metrics,
         "crises": crises_out,
@@ -644,10 +1315,60 @@ def main():
         f"  辅助雷达 -> 信用偏离120D: {cr_r['dev_pct']:+.2%} [{cr_r['label']}] | "
         f"VIX/VIX3M: {vt_r['ratio']} [{vt_r['label']}]"
     )
+    print(
+        f"\n=== 信号突变监测 ({signal_monitor['prev_date']} → {signal_monitor['date']}) ==="
+    )
+    print(
+        f"  最高级别: {signal_monitor['highest_level']} | 可触发告警: {signal_monitor['has_mutation']} "
+        f"| 事件数: {signal_monitor['event_count']} | 指纹: {signal_monitor['fingerprint']}"
+    )
+    for ev in signal_monitor["events"]:
+        print(f"  [{ev['level']}] {ev['title']}：{ev['detail']}")
     print(f"\nSuccessfully generated data/latest_data.json for {latest_date} (model {CONFIG['model_version']})")
 
-    send_notifications(payload)
+    send_notifications(
+        payload,
+        test_alert=test_alert,
+        force_notify=force_notify,
+        force_heartbeat=force_heartbeat,
+        dry_run=dry_run_alerts,
+    )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Tech/AI 量化敞口终端数据更新与信号突变哨兵")
+    parser.add_argument(
+        "--test-alert",
+        action="store_true",
+        default=_env_flag("TEST_ALERT", False),
+        help="发送飞书/Telegram 测试卡片验证通道（不修改去重状态）",
+    )
+    parser.add_argument(
+        "--force-notify",
+        action="store_true",
+        default=_env_flag("FORCE_NOTIFY", False),
+        help="忽略幂等去重状态，强制发送本次告警或心跳",
+    )
+    parser.add_argument(
+        "--force-heartbeat",
+        action="store_true",
+        default=_env_flag("FORCE_HEARTBEAT", False),
+        help="强制发送周报心跳卡片（无突变时生效）",
+    )
+    parser.add_argument(
+        "--dry-run-alerts",
+        action="store_true",
+        default=_env_flag("DRY_RUN_ALERTS", False),
+        help="仅打印通知卡片 JSON 与纯文本，不发送 HTTP 请求",
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(
+        test_alert=args.test_alert,
+        force_notify=args.force_notify,
+        force_heartbeat=args.force_heartbeat,
+        dry_run_alerts=args.dry_run_alerts,
+    )

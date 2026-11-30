@@ -21,7 +21,15 @@
    - 处于倒挂（`≥ 1.03`，红灯）时严控 Gross、严禁恐慌追空；
    - 近 40 日发生倒挂后重新回落至 `< 0.94` 且基准站回 50 日均线上方（绿灯），为高胜率右侧回补加仓窗口。
 
-## GitHub 每日自动更新与 Pages 上线
+## GitHub 每日自动更新、信号突变哨兵与 Pages 上线
 1. **Settings → Actions → General → Workflow permissions**：勾选 **Read and write permissions** 并保存。
 2. **Settings → Pages**：Branch 选择 `main` / `/ (root)` 并保存。
-3. （可选）在 **Settings → Secrets and variables → Actions** 配置 `FEISHU_WEBHOOK_URL` 或 `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`。
+3. **飞书群机器人信号突变告警配置**（Settings → Secrets and variables → Actions）：
+   - `FEISHU_WEBHOOK_URL`（必填）：飞书群自定义机器人 Webhook 地址。
+   - `FEISHU_WEBHOOK_SECRET`（可选）：若在飞书机器人安全设置中勾选了「签名校验」，将密钥填入此处，脚本会自动计算 HMAC-SHA256 签名。
+   - （可选）`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`。
+4. **告警触发规则（平时静默，关键突变秒推富文本卡片）**：
+   - **P0 必动级**：全现金模式触发/解除、`Exec Net` 突破 15% 缓冲区正式调仓、`Target Gross` 单日变动 ≥20% 或 5 日变动 ≥30%。
+   - **P1 变盘级**：市场状态（Regime）区间跃迁、信用利差或 VIX 期限结构辅助雷达变灯、单日动量剧震（`|ΔS_raw| ≥ 0.25` 或 `|ΔS| ≥ 0.12`）。
+   - **周六心跳**：每周六北京时间 08:15 无突变时发送一次蓝色周报心跳卡片，确认云端监控存活；同时通过 `data/alert_state.json` 保证同一交易日不重复轰炸。
+   - **一键通道测试**：在 GitHub Actions 页面手动运行 `Daily Quant Exposure Update` 并勾选 `test_alert` 即可立即验证飞书卡片。

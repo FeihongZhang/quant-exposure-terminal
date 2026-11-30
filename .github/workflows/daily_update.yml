@@ -3,9 +3,25 @@ name: Daily Quant Exposure Update
 on:
   schedule:
     # 周二至周六 UTC 00:15（对应美东周一至周五盘后：冬令时 19:15 / 夏令时 20:15；北京时间早 08:15）
-    # 确保美股正式收盘价与 VWEHX/VFITX 债基当日净值全部入库
+    # 确保美股正式收盘价与 VWEHX/VFITX 债基当日净值全部入库；周六早 08:15 自动兼作周报心跳
     - cron: '15 0 * * 2-6'
-  workflow_dispatch: # 允许在 GitHub 页面手动一键触发
+  workflow_dispatch: # 允许在 GitHub 页面手动一键触发与通道测试
+    inputs:
+      test_alert:
+        description: '发送飞书/Telegram 测试卡片验证通道（不修改去重状态）'
+        required: false
+        default: false
+        type: boolean
+      force_notify:
+        description: '忽略幂等去重状态，强制推送本次信号突变或心跳'
+        required: false
+        default: false
+        type: boolean
+      force_heartbeat:
+        description: '无突变时强制发送周报心跳卡片'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -25,17 +41,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run quant exposure script
+      - name: Run quant exposure script & signal sentinel
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          TEST_ALERT: ${{ inputs.test_alert || false }}
+          FORCE_NOTIFY: ${{ inputs.force_notify || false }}
+          FORCE_HEARTBEAT: ${{ inputs.force_heartbeat || false }}
         run: python update_data.py
 
-      - name: Commit and push updated JSON
+      - name: Commit and push updated JSON & alert state
         run: |
           git config user.name "Quant Bot"
           git config user.email "quant-bot@users.noreply.github.com"
           git add data/latest_data.json
-          git diff --staged --quiet || git commit -m "chore: update quant exposure data"
+          if [ -f data/alert_state.json ]; then git add data/alert_state.json; fi
+          git diff --staged --quiet || git commit -m "chore: update quant exposure data & alert state"
           git push
