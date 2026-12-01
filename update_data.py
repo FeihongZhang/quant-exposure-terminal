@@ -606,6 +606,24 @@ def detect_signal_mutations(
         json.dumps(fp_payload, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
 
+    prev_target_net = float(prev_row["target_net"])
+    curr_qqq = float(close.loc[curr_ts, "QQQ"])
+    prev_qqq = float(close.loc[prev_ts, "QQQ"])
+    curr_sox = float(close.loc[curr_ts, "^SOX"])
+    prev_sox = float(close.loc[prev_ts, "^SOX"])
+    curr_ndx = float(close.loc[curr_ts, "^NDX"])
+    prev_ndx = float(close.loc[prev_ts, "^NDX"])
+    curr_spx = float(close.loc[curr_ts, "^GSPC"])
+    prev_spx = float(close.loc[prev_ts, "^GSPC"])
+    curr_vix = float(close.loc[curr_ts, "^VIX"])
+    prev_vix = float(close.loc[prev_ts, "^VIX"])
+
+    qqq_ret_1d = (curr_qqq / prev_qqq - 1.0) if prev_qqq > 0 else 0.0
+    sox_ret_1d = (curr_sox / prev_sox - 1.0) if prev_sox > 0 else 0.0
+    ndx_ret_1d = (curr_ndx / prev_ndx - 1.0) if prev_ndx > 0 else 0.0
+    spx_ret_1d = (curr_spx / prev_spx - 1.0) if prev_spx > 0 else 0.0
+    bench_ret_1d = float(curr_row["bench_ret"])
+
     return {
         "date": curr_date,
         "prev_date": prev_date,
@@ -615,6 +633,14 @@ def detect_signal_mutations(
         "actionable_count": len(actionable_events),
         "fingerprint": fingerprint,
         "events": events,
+        "market_1d": {
+            "qqq_ret": round(qqq_ret_1d, 4),
+            "sox_ret": round(sox_ret_1d, 4),
+            "bench_ret": round(bench_ret_1d, 4),
+            "ndx_ret": round(ndx_ret_1d, 4),
+            "spx_ret": round(spx_ret_1d, 4),
+            "vix_chg": round(curr_vix - prev_vix, 2),
+        },
         "prev_snapshot": {
             "date": prev_date,
             "S": round(prev_s, 3),
@@ -623,14 +649,20 @@ def detect_signal_mutations(
                 "trend": round(float(prev_row["score_trend"]), 3),
                 "lead": round(float(prev_row["score_lead"]), 3),
             },
+            "target_net": round(prev_target_net, 4),
             "exec_net": round(prev_exec_net, 4),
             "target_gross": round(prev_gross, 4),
             "realized_vol_20d": round(prev_rv20, 4),
             "cash_mode": prev_cash,
             "regime_label": prev_regime["label"],
+            "qqq_price": round(prev_qqq, 2),
+            "ndx_price": round(prev_ndx, 2),
+            "vix": round(prev_vix, 2),
             "credit_level": prev_cr["level"],
+            "credit_label": prev_cr["label"],
             "credit_dev_pct": prev_cr["dev_pct"],
             "vix_term_level": prev_vt["level"],
+            "vix_term_label": prev_vt["label"],
             "vix_term_ratio": prev_vt["ratio"],
         },
     }

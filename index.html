@@ -104,6 +104,52 @@
     </div>
   </section>
 
+  <!-- Daily Change Summary (Latest Trading Day vs Previous Trading Day) -->
+  <section id="dailyDiffSection" class="card p-5 space-y-4 border-emerald-500/25">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5 flex-wrap">
+        <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-900/50 text-emerald-300 border border-emerald-700/50">每日变动</span>
+        <h2 class="text-sm font-semibold text-white">最新交易日 vs 上一交易日变化速览</h2>
+        <span id="dailyDiffDates" class="px-2 py-0.5 text-[11px] mono rounded bg-gray-900 text-gray-300 border border-gray-800">-- → --</span>
+      </div>
+      <span id="dailyDiffStatusBadge" class="self-start sm:self-auto px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-700 bg-gray-900/80 text-gray-300">加载中...</span>
+    </div>
+
+    <div class="p-3.5 rounded-lg bg-gray-900/75 border border-gray-800 space-y-2.5">
+      <p id="dailyDiffSummary" class="text-xs md:text-sm text-gray-200 leading-relaxed">正在对比最新交易日与上一交易日信号变动...</p>
+      <div id="dailyDiffEvents" class="space-y-1.5"></div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+      <!-- Column 1: Position & Regime Changes -->
+      <div class="p-3.5 rounded-lg bg-gray-900/60 border border-gray-800 space-y-2">
+        <div class="font-semibold text-sky-300 flex items-center justify-between">
+          <span>① 仓位指令与状态变化</span>
+          <span class="text-[11px] text-gray-500 font-normal">T-1 → T</span>
+        </div>
+        <div id="dailyDiffColPos" class="space-y-1.5 divide-y divide-gray-800/60"></div>
+      </div>
+
+      <!-- Column 2: Core 2-Factor Consensus Changes -->
+      <div class="p-3.5 rounded-lg bg-gray-900/60 border border-gray-800 space-y-2">
+        <div class="font-semibold text-amber-300 flex items-center justify-between">
+          <span>② 核心 2 因子共识变化</span>
+          <span class="text-[11px] text-gray-500 font-normal">T-1 → T</span>
+        </div>
+        <div id="dailyDiffColFactors" class="space-y-1.5 divide-y divide-gray-800/60"></div>
+      </div>
+
+      <!-- Column 3: Market & Auxiliary Radar Changes -->
+      <div class="p-3.5 rounded-lg bg-gray-900/60 border border-gray-800 space-y-2">
+        <div class="font-semibold text-purple-300 flex items-center justify-between">
+          <span>③ 市场行情与辅助雷达变化</span>
+          <span class="text-[11px] text-gray-500 font-normal">单日变动</span>
+        </div>
+        <div id="dailyDiffColMarket" class="space-y-1.5 divide-y divide-gray-800/60"></div>
+      </div>
+    </div>
+  </section>
+
   <!-- Top KPI Cards -->
   <section class="grid grid-cols-1 md:grid-cols-4 gap-4">
     <div class="card p-5">
@@ -1609,6 +1655,266 @@
       });
     }
 
+    function renderDailyChange(data) {
+      const section = document.getElementById('dailyDiffSection');
+      const monitor = data.signal_monitor;
+      const l = data.latest;
+      const r = data.radar || {};
+      if (!section || !monitor || !monitor.prev_snapshot || !l) {
+        if (section) section.classList.add('hidden');
+        return;
+      }
+      section.classList.remove('hidden');
+
+      const prev = monitor.prev_snapshot;
+      const m1d = monitor.market_1d || {};
+      const events = monitor.events || [];
+      const currDate = monitor.date || l.date;
+      const prevDate = monitor.prev_date || prev.date || '--';
+
+      const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+      const fmtSigned = (v, d = 2) => (v == null || Number.isNaN(v)) ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
+      const fmtPct2 = (v, sign = false) => (v == null || Number.isNaN(v)) ? '--' : `${sign && v > 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;
+
+      const deltaBadge = (diff, text, { threshold = 1e-6, invert = false, neutral = false } = {}) => {
+        if (diff == null || Number.isNaN(diff) || Math.abs(diff) < threshold) {
+          return `<span class="px-1.5 py-0.5 rounded mono text-[11px] bg-gray-800/90 text-gray-400 border border-gray-700/60">持平</span>`;
+        }
+        let cls = 'bg-sky-950/70 text-sky-300 border-sky-800/70';
+        if (!neutral) {
+          const good = invert ? diff < 0 : diff > 0;
+          cls = good
+            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800/70'
+            : 'bg-rose-950/70 text-rose-300 border-rose-800/70';
+        }
+        return `<span class="px-1.5 py-0.5 rounded mono text-[11px] font-semibold border ${cls}">${text}</span>`;
+      };
+
+      const makeRow = (label, transitionHtml, badgeHtml) => `
+        <div class="pt-1.5 first:pt-0 flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-gray-400 truncate">${label}</div>
+            <div class="mono text-[11px] text-gray-200 mt-0.5">${transitionHtml}</div>
+          </div>
+          <div class="shrink-0 text-right">${badgeHtml}</div>
+        </div>
+      `;
+
+      // Header dates & severity badge
+      document.getElementById('dailyDiffDates').textContent = `${prevDate} → ${currDate}`;
+      const statusBadge = document.getElementById('dailyDiffStatusBadge');
+      const level = monitor.highest_level || 'NONE';
+      section.classList.remove('border-emerald-500/25', 'border-rose-500/40', 'border-amber-500/40', 'border-sky-500/40');
+      if (level === 'P0') {
+        section.classList.add('border-rose-500/40');
+        statusBadge.className = 'self-start sm:self-auto px-2.5 py-1 text-xs font-semibold rounded-full border border-rose-600/70 bg-rose-950/70 text-rose-300';
+        statusBadge.textContent = `● P0 触发调仓 / 模式切换（${events.length} 项变动）`;
+      } else if (level === 'P1') {
+        section.classList.add('border-amber-500/40');
+        statusBadge.className = 'self-start sm:self-auto px-2.5 py-1 text-xs font-semibold rounded-full border border-amber-600/70 bg-amber-950/70 text-amber-300';
+        statusBadge.textContent = `● P1 信号变盘（${events.length} 项变动）`;
+      } else if (level === 'P2') {
+        section.classList.add('border-sky-500/40');
+        statusBadge.className = 'self-start sm:self-auto px-2.5 py-1 text-xs font-semibold rounded-full border border-sky-600/70 bg-sky-950/70 text-sky-300';
+        statusBadge.textContent = `● P2 逼近阈值预警（${events.length} 项提醒）`;
+      } else {
+        section.classList.add('border-emerald-500/25');
+        statusBadge.className = 'self-start sm:self-auto px-2.5 py-1 text-xs font-semibold rounded-full border border-emerald-700/60 bg-emerald-950/60 text-emerald-300';
+        statusBadge.textContent = '● 无重大突变 · 维持当前纪律';
+      }
+
+      // Deltas
+      const dExecNet = l.exec_net - prev.exec_net;
+      const prevTargetNet = prev.target_net != null ? prev.target_net : prev.exec_net;
+      const currTargetNet = l.target_net != null ? l.target_net : l.exec_net;
+      const dTargetNet = currTargetNet - prevTargetNet;
+      const dGross = l.target_gross - prev.target_gross;
+      const dS = l.S - prev.S;
+      const dSRaw = (l.S_raw != null && prev.S_raw != null) ? (l.S_raw - prev.S_raw) : null;
+      const dTrend = (l.scores?.trend ?? 0) - (prev.scores?.trend ?? 0);
+      const dLead = (l.scores?.lead ?? 0) - (prev.scores?.lead ?? 0);
+      const dRv20 = l.realized_vol_20d - prev.realized_vol_20d;
+
+      const currCr = r.credit || {};
+      const currVt = r.vix_term || {};
+      const dCrDev = (currCr.dev_pct != null && prev.credit_dev_pct != null) ? (currCr.dev_pct - prev.credit_dev_pct) : null;
+      const dVtRatio = (currVt.ratio != null && prev.vix_term_ratio != null) ? (currVt.ratio - prev.vix_term_ratio) : null;
+      const crChanged = prev.credit_level && currCr.level && prev.credit_level !== currCr.level;
+      const vtChanged = prev.vix_term_level && currVt.level && prev.vix_term_level !== currVt.level;
+
+      // Build plain-Chinese daily summary
+      const summaryParts = [];
+      if (m1d.bench_ret != null) {
+        const bCls = m1d.bench_ret >= 0 ? 'text-emerald-300' : 'text-rose-300';
+        const vixDeltaText = m1d.vix_chg != null ? `（${fmtSigned(m1d.vix_chg, 2)}）` : '';
+        summaryParts.push(
+          `最新收盘（<span class="mono text-white">${escHtml(currDate)}</span>）科技基准 <span class="mono font-semibold ${bCls}">${fmtPct2(m1d.bench_ret, true)}</span>（QQQ <span class="mono">${fmtPct2(m1d.qqq_ret, true)}</span> / SOX <span class="mono">${fmtPct2(m1d.sox_ret, true)}</span>），VIX 收于 <span class="mono text-white">${l.vix.toFixed(2)}</span><span class="mono text-gray-400">${vixDeltaText}</span>。`
+        );
+      } else {
+        summaryParts.push(`最新交易日 <span class="mono text-white">${escHtml(currDate)}</span> 对比上一交易日 <span class="mono text-gray-300">${escHtml(prevDate)}</span>：`);
+      }
+
+      if (Boolean(l.cash_mode) !== Boolean(prev.cash_mode)) {
+        if (l.cash_mode) {
+          summaryParts.push(`<span class="text-purple-300 font-semibold">触发全现金避险模式</span>：Exec Net 与 Target Gross 同步强制归零（<span class="mono">${fmtPct(prev.exec_net, true)} → +0.0%</span>）。`);
+        } else {
+          summaryParts.push(`<span class="text-emerald-300 font-semibold">解除全现金观望模式</span>：恢复开仓至 Exec Net <span class="mono text-white">${fmtPct(l.exec_net, true)}</span> / Target Gross <span class="mono text-white">${fmtPct(l.target_gross)}</span>。`);
+        }
+      } else if (Math.abs(dExecNet) >= 1e-4) {
+        const dirTxt = dExecNet > 0 ? '正式触发加仓' : '正式触发减仓';
+        const dirCls = dExecNet > 0 ? 'text-emerald-300' : 'text-rose-300';
+        summaryParts.push(`<span class="${dirCls} font-semibold">${dirTxt}</span>：Exec Net 从 <span class="mono">${fmtPct(prev.exec_net, true)}</span> 调整至 <span class="mono text-white font-semibold">${fmtPct(l.exec_net, true)}</span>（变动 <span class="mono">${fmtPct(dExecNet, true)}</span>）。`);
+      } else if (l.cash_mode) {
+        summaryParts.push(`继续维持<span class="text-purple-300 font-semibold">全现金观望模式</span>（Gross 0.0% / Net 0.0%），当前 S=<span class="mono">${fmtSigned(l.S, 2)}</span>、RV20=<span class="mono">${fmtPct(l.realized_vol_20d)}</span>（需 S≥0 或 RV20≤45.0% 解除）。`);
+      } else {
+        const gap = currTargetNet - l.exec_net;
+        const dist = Math.max(0, 0.15 - Math.abs(gap));
+        const grossDesc = Math.abs(dGross) >= 0.0005
+          ? `Target Gross 由 <span class="mono">${fmtPct(prev.target_gross)}</span> 变动至 <span class="mono text-white">${fmtPct(l.target_gross)}</span>（<span class="mono">${fmtPct(dGross, true)}</span>）`
+          : `Target Gross 维持 <span class="mono text-white">${fmtPct(l.target_gross)}</span>`;
+        summaryParts.push(
+          `未触发 15% 调仓缓冲，继续维持 Exec Net <span class="mono text-white font-semibold">${fmtPct(l.exec_net, true)}</span>（原始目标 <span class="mono">${fmtPct(currTargetNet, true)}</span>，当前偏离 <span class="mono">${fmtPct(gap, true)}</span>，距调仓线还差 <span class="mono text-sky-300">${fmtPct(dist)}</span>）；${grossDesc}。`
+        );
+      }
+
+      if (crChanged || vtChanged) {
+        const rNotes = [];
+        if (crChanged) rNotes.push(`信用雷达 ${escHtml(prev.credit_label || prev.credit_level)} → ${escHtml(currCr.label)}`);
+        if (vtChanged) rNotes.push(`VIX 期限雷达 ${escHtml(prev.vix_term_label || prev.vix_term_level)} → ${escHtml(currVt.label)}`);
+        summaryParts.push(`<span class="text-amber-300 font-medium">辅助雷达变灯：${rNotes.join('；')}</span>。`);
+      } else {
+        summaryParts.push(`双辅助雷达灯色均维持不变。`);
+      }
+      document.getElementById('dailyDiffSummary').innerHTML = summaryParts.join(' ');
+
+      // Events list
+      const evContainer = document.getElementById('dailyDiffEvents');
+      if (events.length > 0) {
+        const lvStyle = {
+          P0: 'bg-rose-950/90 text-rose-300 border-rose-700/80',
+          P1: 'bg-amber-950/90 text-amber-300 border-amber-700/80',
+          P2: 'bg-sky-950/90 text-sky-300 border-sky-700/80',
+        };
+        evContainer.innerHTML = events.map(ev => `
+          <div class="flex items-start gap-2 text-xs p-2 rounded-md bg-gray-950/70 border border-gray-800/80">
+            <span class="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold mono border ${lvStyle[ev.level] || lvStyle.P2}">${escHtml(ev.level)}</span>
+            <div class="text-gray-300 leading-relaxed">
+              <span class="text-white font-semibold">${escHtml(ev.title)}：</span>${escHtml(ev.detail)}
+            </div>
+          </div>
+        `).join('');
+      } else {
+        evContainer.innerHTML = `
+          <div class="flex items-center gap-2 text-xs text-emerald-300/90 bg-emerald-950/25 border border-emerald-900/50 rounded-md px-2.5 py-1.5">
+            <span>✓</span>
+            <span>相较 ${escHtml(prevDate)}，今日未触发任何 P0 调仓 / P1 变盘或 P2 阈值预警，模型各项指标运行平稳。</span>
+          </div>
+        `;
+      }
+
+      // Column 1: Position & Regime
+      const regimeChanged = prev.regime_label !== l.regime.label;
+      const cashChanged = Boolean(prev.cash_mode) !== Boolean(l.cash_mode);
+      const regimeTransition = regimeChanged
+        ? `<span class="text-gray-400">${escHtml(prev.regime_label)}</span> → <span class="font-semibold" style="color:${l.regime.color}">${escHtml(l.regime.label)}</span>`
+        : `<span style="color:${l.regime.color}">${escHtml(l.regime.label)}</span>`;
+      const regimeBadge = cashChanged
+        ? `<span class="px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-purple-950/80 text-purple-300 border-purple-700/70">${l.cash_mode ? '切入全现金' : '解除全现金'}</span>`
+        : (regimeChanged
+          ? `<span class="px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-amber-950/80 text-amber-300 border-amber-700/70">区间跃迁</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[11px] bg-gray-800/90 text-gray-400 border border-gray-700/60">维持状态</span>`);
+
+      document.getElementById('dailyDiffColPos').innerHTML = [
+        makeRow(
+          '执行净敞口 Exec Net',
+          `${fmtPct(prev.exec_net, true)} → <span class="text-white font-semibold">${fmtPct(l.exec_net, true)}</span>`,
+          deltaBadge(dExecNet, fmtPct(dExecNet, true), { threshold: 0.0005 })
+        ),
+        makeRow(
+          '原始目标 Net（缓冲前）',
+          `${fmtPct(prevTargetNet, true)} → <span class="text-white">${fmtPct(currTargetNet, true)}</span>`,
+          deltaBadge(dTargetNet, fmtPct(dTargetNet, true), { threshold: 0.0005 })
+        ),
+        makeRow(
+          '目标总敞口 Target Gross',
+          `${fmtPct(prev.target_gross)} → <span class="text-white font-semibold">${fmtPct(l.target_gross)}</span>`,
+          deltaBadge(dGross, fmtPct(dGross, true), { threshold: 0.0005 })
+        ),
+        makeRow('市场状态 / 全现金风控', regimeTransition, regimeBadge),
+      ].join('');
+
+      // Column 2: Core 2-Factor Consensus
+      document.getElementById('dailyDiffColFactors').innerHTML = [
+        makeRow(
+          '综合共识得分 S (10D EMA)',
+          `${fmtSigned(prev.S, 2)} → <span class="font-semibold" style="color:${l.regime.color}">${fmtSigned(l.S, 2)}</span>`,
+          deltaBadge(dS, fmtSigned(dS, 2), { threshold: 0.005 })
+        ),
+        makeRow(
+          '单日未平滑得分 S_raw',
+          `${fmtSigned(prev.S_raw, 2)} → <span class="text-white">${fmtSigned(l.S_raw, 2)}</span>`,
+          deltaBadge(dSRaw, fmtSigned(dSRaw, 2), { threshold: 0.005 })
+        ),
+        makeRow(
+          '因子 1 · 长期趋势 (65%)',
+          `${fmtSigned(prev.scores?.trend, 2)} → <span class="text-white">${fmtSigned(l.scores?.trend, 2)}</span>`,
+          deltaBadge(dTrend, fmtSigned(dTrend, 2), { threshold: 0.005 })
+        ),
+        makeRow(
+          '因子 2 · 相对标普 (35%)',
+          `${fmtSigned(prev.scores?.lead, 2)} → <span class="text-white">${fmtSigned(l.scores?.lead, 2)}</span>`,
+          deltaBadge(dLead, fmtSigned(dLead, 2), { threshold: 0.005 })
+        ),
+      ].join('');
+
+      // Column 3: Market & Auxiliary Radars
+      const marketLine = m1d.qqq_ret != null
+        ? `QQQ <span class="${m1d.qqq_ret >= 0 ? 'text-emerald-300' : 'text-rose-300'}">${fmtPct2(m1d.qqq_ret, true)}</span> · SOX <span class="${m1d.sox_ret >= 0 ? 'text-emerald-300' : 'text-rose-300'}">${fmtPct2(m1d.sox_ret, true)}</span>`
+        : `QQQ $${l.qqq_price.toFixed(2)} · VIX ${l.vix.toFixed(2)}`;
+      const marketBadge = m1d.bench_ret != null
+        ? deltaBadge(m1d.bench_ret, `基准 ${fmtPct2(m1d.bench_ret, true)}`, { threshold: 0.00005 })
+        : `<span class="px-1.5 py-0.5 rounded mono text-[11px] bg-gray-800 text-gray-400">--</span>`;
+
+      const shortRadarLbl = (lbl) => String(lbl || '').split('（')[0].trim();
+      const radarTag = (changed, prevLbl, currLbl, currLv) => {
+        const lvColor = currLv === 'danger' ? 'text-rose-300' : (currLv === 'warn' ? 'text-amber-300' : 'text-emerald-300');
+        const pTxt = shortRadarLbl(prevLbl);
+        const cTxt = shortRadarLbl(currLbl);
+        if (changed) {
+          return `<span class="text-[10px] font-sans text-amber-300 ml-1.5">[${escHtml(pTxt)} → ${escHtml(cTxt)}]</span>`;
+        }
+        return `<span class="text-[10px] font-sans ${lvColor} ml-1.5">[${escHtml(cTxt || '维持')}]</span>`;
+      };
+
+      const crTrans = (prev.credit_dev_pct != null && currCr.dev_pct != null)
+        ? `${fmtPct2(prev.credit_dev_pct, true)} → <span class="text-white">${fmtPct2(currCr.dev_pct, true)}</span>${radarTag(crChanged, prev.credit_label, currCr.label, currCr.level)}`
+        : '--';
+      const vtTrans = (prev.vix_term_ratio != null && currVt.ratio != null)
+        ? `${prev.vix_term_ratio.toFixed(3)} → <span class="text-white">${currVt.ratio.toFixed(3)}</span>${radarTag(vtChanged, prev.vix_term_label, currVt.label, currVt.level)}`
+        : '--';
+
+      document.getElementById('dailyDiffColMarket').innerHTML = [
+        makeRow('核心基准单日涨跌 (70/30)', marketLine, marketBadge),
+        makeRow(
+          '20D 年化波动率 RV20',
+          `${fmtPct(prev.realized_vol_20d)} → <span class="text-white">${fmtPct(l.realized_vol_20d)}</span>`,
+          deltaBadge(dRv20, fmtPct(dRv20, true), { threshold: 0.0005, invert: true })
+        ),
+        makeRow(
+          '雷达 A · 信用利差偏离 120D',
+          crTrans,
+          deltaBadge(dCrDev, dCrDev != null ? `${dCrDev >= 0 ? '+' : ''}${(dCrDev * 100).toFixed(2)}pp` : '--', { threshold: 0.00005 })
+        ),
+        makeRow(
+          '雷达 B · VIX / VIX3M 比值',
+          vtTrans,
+          deltaBadge(dVtRatio, fmtSigned(dVtRatio, 3), { threshold: 0.0005, invert: true })
+        ),
+      ].join('');
+    }
+
     async function init() {
       try {
         const res = await fetch(`./data/latest_data.json?t=${Date.now()}`);
@@ -1660,6 +1966,7 @@
         document.getElementById('qqqPrice').textContent = l.qqq_price.toFixed(2);
         document.getElementById('ndxPrice').textContent = l.ndx_price.toFixed(0);
 
+        renderDailyChange(data);
         renderFactorBars(l.scores, l.factor_details, l.factor_stats, data.daily_net);
         renderRadar(data.radar, data.daily_net);
         updateHedgeCalc();
