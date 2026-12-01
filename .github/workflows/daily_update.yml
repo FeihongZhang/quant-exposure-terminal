@@ -2,9 +2,9 @@ name: Daily Quant Exposure Update
 
 on:
   schedule:
-    # 周二至周六 UTC 00:15（对应美东周一至周五盘后：冬令时 19:15 / 夏令时 20:15；北京时间早 08:15）
-    # 确保美股正式收盘价与 VWEHX/VFITX 债基当日净值全部入库；周六早 08:15 自动兼作周报心跳
-    - cron: '15 0 * * 2-6'
+    # 周一至周五 UTC 23:37（对应美东盘后：冬令时 18:37 / 夏令时 19:37；北京时间周二至周六早 07:37）
+    # 刻意错峰避开 UTC 00:00-00:30 全球 GitHub Actions 午夜拥堵高峰，同时确保收盘价与 VWEHX/VFITX 债基净值全部入库
+    - cron: '37 23 * * 1-5'
   workflow_dispatch: # 允许在 GitHub 页面手动一键触发与通道测试
     inputs:
       test_alert:
@@ -50,6 +50,7 @@ jobs:
           TEST_ALERT: ${{ inputs.test_alert || false }}
           FORCE_NOTIFY: ${{ inputs.force_notify || false }}
           FORCE_HEARTBEAT: ${{ inputs.force_heartbeat || false }}
+          ALLOW_INTRADAY: 'false'
         run: python update_data.py
 
       - name: Commit and push updated JSON & alert state

@@ -29,6 +29,11 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone, timedelta
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
+
 TERMINAL_URL = "https://feihongzhang.github.io/quant-exposure-terminal/"
 ALERT_STATE_PATH = os.path.join("data", "alert_state.json")
 BJT = timezone(timedelta(hours=8))
@@ -167,7 +172,56 @@ def extract_major_rebalances(
     return events
 
 
-def download_close_data(core_tickers: list, aux_tickers: list, start_date: str) -> pd.DataFrame:
+def _now_us_eastern(now_utc: datetime = None) -> datetime:
+    """获取当前美东时间（优先使用 IANA America/New_York，无 tzdata 时按美国夏令时规则回退）"""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    if ZoneInfo is not None:
+        try:
+            return now_utc.astimezone(ZoneInfo("America/New_York"))
+        except Exception:
+            pass
+    y = now_utc.year
+    mar1 = datetime(y, 3, 1, tzinfo=timezone.utc)
+    dst_start = mar1 + timedelta(days=(6 - mar1.weekday()) % 7 + 7, hours=7)
+    nov1 = datetime(y, 11, 1, tzinfo=timezone.utc)
+    dst_end = nov1 + timedelta(days=(6 - nov1.weekday()) % 7, hours=6)
+    offset = -4 if dst_start <= now_utc < dst_end else -5
+    return now_utc.astimezone(timezone(timedelta(hours=offset)))
+
+
+def drop_unclosed_intraday_row(
+    core_df: pd.DataFrame, now_utc: datetime = None, allow_intraday: bool = False
+) -> pd.DataFrame:
+    """
+    防盘中未收盘数据误报保护：
+    若脚本因调度延迟落入美股交易时段（美东时间 < 16:15），yfinance 会返回当日盘中实时价，
+    且 VWEHX/VFITX 共同基金当日净值尚未更新。默认自动剔除该盘中行，仅基于已正式收盘日计算与告警。
+    """
+    if allow_intraday or core_df.empty:
+        return core_df
+    now_et = _now_us_eastern(now_utc)
+    today_et = now_et.date()
+    while not core_df.empty:
+        last_dt = core_df.index[-1].date()
+        is_future = last_dt > today_et
+        is_unclosed_today = last_dt == today_et and (now_et.hour, now_et.minute) < (16, 15)
+        if is_future or is_unclosed_today:
+            dropped = core_df.index[-1].strftime("%Y-%m-%d")
+            core_df = core_df.iloc[:-1]
+            prev_valid = core_df.index[-1].strftime("%Y-%m-%d") if not core_df.empty else "N/A"
+            print(
+                f"[Intraday Guard] 检测到未正式收盘的盘中行 {dropped}"
+                f"（美东时间 {now_et.strftime('%Y-%m-%d %H:%M')} < 16:15），"
+                f"已自动剔除，改用最近正式收盘日 {prev_valid}。"
+            )
+        else:
+            break
+    return core_df
+
+
+def download_close_data(
+    core_tickers: list, aux_tickers: list, start_date: str, allow_intraday: bool = False
+) -> pd.DataFrame:
     all_tickers = core_tickers + aux_tickers
     raw = yf.download(
         all_tickers,
@@ -217,6 +271,7 @@ def download_close_data(core_tickers: list, aux_tickers: list, start_date: str) 
             core_df[t] = close[t].ffill().reindex(core_df.index)
         else:
             core_df[t] = np.nan
+    core_df = drop_unclosed_intraday_row(core_df, allow_intraday=allow_intraday)
     return core_df
 
 
@@ -1053,8 +1108,11 @@ def main(
     force_notify: bool = False,
     force_heartbeat: bool = False,
     dry_run_alerts: bool = False,
+    allow_intraday: bool = False,
 ):
-    close = download_close_data(CORE_TICKERS, AUX_TICKERS, CONFIG["start_date"])
+    close = download_close_data(
+        CORE_TICKERS, AUX_TICKERS, CONFIG["start_date"], allow_intraday=allow_intraday
+    )
 
     ret_qqq = close["QQQ"].pct_change().fillna(0)
     ret_sox = close["^SOX"].pct_change().fillna(0)
@@ -1403,6 +1461,12 @@ def parse_args():
         default=_env_flag("DRY_RUN_ALERTS", False),
         help="仅打印通知卡片 JSON 与纯文本，不发送 HTTP 请求",
     )
+    parser.add_argument(
+        "--allow-intraday",
+        action="store_true",
+        default=_env_flag("ALLOW_INTRADAY", False),
+        help="允许使用美股尚未正式收盘的盘中实时行（默认关闭，严格仅用收盘日）",
+    )
     return parser.parse_args()
 
 
@@ -1413,4 +1477,5 @@ if __name__ == "__main__":
         force_notify=args.force_notify,
         force_heartbeat=args.force_heartbeat,
         dry_run_alerts=args.dry_run_alerts,
+        allow_intraday=args.allow_intraday,
     )
