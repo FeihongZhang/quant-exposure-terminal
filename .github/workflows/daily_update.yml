@@ -2,9 +2,9 @@ name: Daily Quant Exposure Update
 
 on:
   schedule:
-    # 周一至周五 UTC 23:37（对应美东盘后：冬令时 18:37 / 夏令时 19:37；北京时间周二至周六早 07:37）
-    # 刻意错峰避开 UTC 00:00-00:30 全球 GitHub Actions 午夜拥堵高峰，同时确保收盘价与 VWEHX/VFITX 债基净值全部入库
-    - cron: '37 23 * * 1-5'
+    # 周一至周五 UTC 21:27（对应美东盘后：冬令时 16:27 / 夏令时 17:27；北京时间周二至周六早 05:27）
+    # 错峰避开 UTC 00:00 拥堵高峰，美股正式收盘后第一时间推送主模型与 VIX 信号
+    - cron: '27 21 * * 1-5'
   workflow_dispatch: # 允许在 GitHub 页面手动一键触发与通道测试
     inputs:
       test_alert:
