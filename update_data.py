@@ -372,6 +372,253 @@ def build_radar_snapshot(close: pd.DataFrame, bench_idx: pd.Series) -> dict:
     }
 
 
+def _valuation_series_stats(series: pd.Series) -> dict:
+    s = series.dropna()
+    if len(s) == 0:
+        return {}
+    cur = float(s.iloc[-1])
+    mean = float(s.mean())
+    std = float(s.std())
+    z = (cur - mean) / std if std > 0 else 0.0
+    pct_rank = float((s <= cur).mean())
+    return {
+        "curr": round(cur, 2),
+        "mean": round(mean, 2),
+        "std": round(std, 2),
+        "band_lower": round(max(0.0, mean - std), 2),
+        "band_upper": round(mean + std, 2),
+        "p10": round(float(s.quantile(0.10)), 2),
+        "p50": round(float(s.median()), 2),
+        "p90": round(float(s.quantile(0.90)), 2),
+        "min": round(float(s.min()), 2),
+        "max": round(float(s.max()), 2),
+        "pct_rank": round(pct_rank, 4),
+        "z_score": round(z, 2),
+    }
+
+
+def build_valuation_payload(
+    close: pd.DataFrame,
+    csv_path: str = "data/bloomberg_valuation.csv",
+    display_start: str = "2016-01-01",
+) -> dict:
+    """
+    基于 Bloomberg 周频盈利与价格底座（2011 至今），构建 NDX 与 SOX 双估值河道及多期限 P/E
+    （LTM P/E、NTM P/E、5y CAPE trailing / n12m / n24m + NTM EPS 同比增速）。
+    若 Yahoo Finance 最新收盘日期晚于 Bloomberg 底座日期，自动用最新收盘价 + 最近一期
+    Bloomberg 一致预期 EPS 衔接实时估算点（并显性标注 EPS 截止日期）。
+    """
+    if not os.path.exists(csv_path):
+        return None
+
+    raw = pd.read_csv(csv_path, parse_dates=["date"]).sort_values("date").set_index("date")
+    if raw.empty:
+        return None
+
+    bbg_as_of = raw.index[-1].strftime("%Y-%m-%d")
+    live_ts = close.index[-1]
+    live_date = live_ts.strftime("%Y-%m-%d")
+    can_bridge = live_ts > raw.index[-1]
+
+    specs = [
+        {
+            "key": "ndx",
+            "name": "NDX（纳斯达克 100）",
+            "short_name": "NDX",
+            "bbg_ticker": "NDX Index",
+            "yf_ticker": "^NDX",
+            "river_multiples": [19, 23, 27],
+        },
+        {
+            "key": "sox",
+            "name": "SOX（费城半导体）",
+            "short_name": "SOX",
+            "bbg_ticker": "SOX Index",
+            "yf_ticker": "^SOX",
+            "river_multiples": [15, 19, 24],
+        },
+    ]
+
+    result = {
+        "source": "Bloomberg (PX_LAST / TRAIL_12M_EPS / BEST_EPS 1BF & 2BF)",
+        "bbg_eps_as_of": bbg_as_of,
+        "latest_price_date": live_date if can_bridge else bbg_as_of,
+        "is_live_bridged": bool(can_bridge),
+        "display_start": display_start,
+        "indices": {},
+    }
+
+    for sp in specs:
+        k = sp["key"]
+        df = pd.DataFrame(
+            {
+                "px": pd.to_numeric(raw[f"{k}_px"], errors="coerce"),
+                "ltm_eps": pd.to_numeric(raw[f"{k}_ltm_eps"], errors="coerce"),
+                "ntm_eps": pd.to_numeric(raw[f"{k}_ntm_eps"], errors="coerce"),
+                "n24m_eps": pd.to_numeric(raw[f"{k}_n24m_eps"], errors="coerce"),
+                "bbg_pe": pd.to_numeric(raw[f"{k}_bbg_pe"], errors="coerce"),
+            },
+            index=raw.index,
+        ).dropna(subset=["px", "ltm_eps", "ntm_eps"])
+
+        # 严格在周频 Bloomberg 序列上计算 5y 滚动盈利均值与 YoY/13W 增速（避免日频衔接行导致 shift 错位）
+        df["ltm_5y_avg"] = df["ltm_eps"].rolling(260, min_periods=200).mean()
+        df["ltm_4y_avg"] = df["ltm_eps"].rolling(208, min_periods=160).mean()
+        df["ltm_3y_avg"] = df["ltm_eps"].rolling(156, min_periods=120).mean()
+        df["ntm_yoy"] = (df["ntm_eps"] / df["ntm_eps"].shift(52) - 1.0) * 100.0
+        df["ntm_chg_13w"] = df["ntm_eps"] / df["ntm_eps"].shift(13) - 1.0
+
+        if can_bridge and sp["yf_ticker"] in close.columns:
+            live_px = float(close.loc[live_ts, sp["yf_ticker"]])
+            last_row = df.iloc[-1]
+            # 衔接最新盘后收盘价，并沿用最近一期 Bloomberg 周频盈利与滚动均值
+            scale_pe = live_px / float(last_row["px"]) if float(last_row["px"]) > 0 else 1.0
+            df.loc[live_ts] = {
+                "px": live_px,
+                "ltm_eps": float(last_row["ltm_eps"]),
+                "ntm_eps": float(last_row["ntm_eps"]),
+                "n24m_eps": float(last_row["n24m_eps"]) if pd.notna(last_row["n24m_eps"]) else np.nan,
+                "bbg_pe": float(last_row["bbg_pe"]) * scale_pe if pd.notna(last_row["bbg_pe"]) else np.nan,
+                "ltm_5y_avg": float(last_row["ltm_5y_avg"]) if pd.notna(last_row["ltm_5y_avg"]) else np.nan,
+                "ltm_4y_avg": float(last_row["ltm_4y_avg"]) if pd.notna(last_row["ltm_4y_avg"]) else np.nan,
+                "ltm_3y_avg": float(last_row["ltm_3y_avg"]) if pd.notna(last_row["ltm_3y_avg"]) else np.nan,
+                "ntm_yoy": float(last_row["ntm_yoy"]) if pd.notna(last_row["ntm_yoy"]) else np.nan,
+                "ntm_chg_13w": float(last_row["ntm_chg_13w"]) if pd.notna(last_row["ntm_chg_13w"]) else np.nan,
+            }
+
+        # Multi-horizon valuation metrics (aligned with Fidelity Earnings & Valuation methodology)
+        df["ltm_pe"] = df["px"] / df["ltm_eps"]
+        df["ntm_pe"] = df["px"] / df["ntm_eps"]
+        df["n24m_pe"] = df["px"] / df["n24m_eps"]
+        # 5y CAPE (trailing): Price / 5-year (260w) average LTM EPS
+        df["cape_tr"] = df["px"] / df["ltm_5y_avg"]
+        # 5y CAPE (n12m): Price / average(4 trailing years LTM EPS + 1 forward year NTM EPS)
+        df["cape_12"] = df["px"] / ((4.0 * df["ltm_4y_avg"] + df["ntm_eps"]) / 5.0)
+        # 5y CAPE (n24m): Price / average(3 trailing years LTM EPS + NTM EPS + N24M EPS)
+        df["cape_24"] = df["px"] / ((3.0 * df["ltm_3y_avg"] + df["ntm_eps"] + df["n24m_eps"]) / 5.0)
+
+        sub = df.loc[display_start:].copy()
+        m_low, m_mid, m_high = sp["river_multiples"]
+
+        ntm_st = _valuation_series_stats(sub["ntm_pe"])
+        ltm_st = _valuation_series_stats(sub["ltm_pe"])
+        ctr_st = _valuation_series_stats(sub["cape_tr"])
+        c12_st = _valuation_series_stats(sub["cape_12"])
+        c24_st = _valuation_series_stats(sub["cape_24"])
+
+        cur = sub.iloc[-1]
+        ntm_pct = ntm_st.get("pct_rank", 0.5)
+        ctr_pct = ctr_st.get("pct_rank", 0.5)
+        chg_13w = round(float(cur["ntm_chg_13w"]), 4) if pd.notna(cur["ntm_chg_13w"]) else 0.0
+        yoy_val = round(float(cur["ntm_yoy"]), 1) if pd.notna(cur["ntm_yoy"]) else 0.0
+        cur_ntm_pe = round(float(cur["ntm_pe"]), 1)
+        cur_cape_tr = round(float(cur["cape_tr"]), 1) if pd.notna(cur["cape_tr"]) else 0.0
+
+        if chg_13w <= -0.02:
+            diag = {
+                "level": "danger",
+                "label": "盈利预期下修期（谨防杀盈利陷阱）",
+                "color": "#ef4444",
+                "summary": (
+                    f"近 13 周 NTM EPS 预期下修 {chg_13w:+.1%}，河道斜率走弱；"
+                    f"此时即便 NTM P/E 回落至 {cur_ntm_pe:.1f}x，仍需等待盈利预期企稳。"
+                ),
+            }
+        elif ntm_pct <= 0.15 and ctr_pct >= 0.65:
+            diag = {
+                "level": "warn",
+                "label": "前瞻极低估 · 周期 CAPE 偏高（预期兑现分歧期）",
+                "color": "#f59e0b",
+                "summary": (
+                    f"NTM P/E 仅 {cur_ntm_pe:.1f}x（10 年 {ntm_pct*100:.1f}% 极低分位，10Y 均值 {ntm_st['mean']:.1f}x），"
+                    f"且近 13 周 NTM EPS 仍上修 {chg_13w:+.1%}（YoY {yoy_val:+.0f}%）；"
+                    f"但 5y CAPE (trailing) 仍在 {cur_cape_tr:.1f}x（{ctr_pct*100:.0f}% 分位），说明市场正在激烈定价「高盈利预期能否兑现」的分歧——"
+                    f"若盈利不砍单则是极佳赔率坑，若后续下修则易触发周期回落。"
+                ),
+            }
+        elif ntm_pct <= 0.20:
+            diag = {
+                "level": "ok",
+                "label": "高赔率好球带（盈利向上 + 估值消化充分）",
+                "color": "#10b981",
+                "summary": (
+                    f"NTM P/E 回落至 {cur_ntm_pe:.1f}x（10 年 {ntm_pct*100:.1f}% 分位），"
+                    f"5y CAPE 同步消化至 {cur_cape_tr:.1f}x，且近 13 周盈利预期维持正斜率（{chg_13w:+.1%}），具备较强中长期安全边际。"
+                ),
+            }
+        elif ntm_pct >= 0.80:
+            diag = {
+                "level": "danger",
+                "label": "估值偏贵区间（安全边际收窄）",
+                "color": "#f43f5e",
+                "summary": (
+                    f"NTM P/E 达 {cur_ntm_pe:.1f}x（10 年 {ntm_pct*100:.1f}% 高位），"
+                    f"股价位于上沿河道附近，对业绩不及预期或利率波动的容错空间较低。"
+                ),
+            }
+        else:
+            diag = {
+                "level": "normal",
+                "label": "估值中性区间（跟随盈利斜率与主趋势）",
+                "color": "#38bdf8",
+                "summary": (
+                    f"NTM P/E {cur_ntm_pe:.1f}x（10 年均值 {ntm_st['mean']:.1f}x，分位 {ntm_pct*100:.0f}%），"
+                    f"近 13 周 NTM EPS 变动 {chg_13w:+.1%}，估值无极端错杀或泡沫，以主模型趋势纪律为主。"
+                ),
+            }
+
+        def _rlist(s_col, ndigits=2):
+            return [round(float(x), ndigits) if pd.notna(x) else None for x in s_col]
+
+        result["indices"][k] = {
+            "name": sp["name"],
+            "short_name": sp["short_name"],
+            "bbg_ticker": sp["bbg_ticker"],
+            "river_multiples": sp["river_multiples"],
+            "latest": {
+                "date": sub.index[-1].strftime("%Y-%m-%d"),
+                "px": round(float(cur["px"]), 2),
+                "ltm_eps": round(float(cur["ltm_eps"]), 2),
+                "ntm_eps": round(float(cur["ntm_eps"]), 2),
+                "n24m_eps": round(float(cur["n24m_eps"]), 2) if pd.notna(cur["n24m_eps"]) else None,
+                "ltm_pe": round(float(cur["ltm_pe"]), 2),
+                "bbg_pe": round(float(cur["bbg_pe"]), 2) if pd.notna(cur["bbg_pe"]) else None,
+                "ntm_pe": round(float(cur["ntm_pe"]), 2),
+                "n24m_pe": round(float(cur["n24m_pe"]), 2) if pd.notna(cur["n24m_pe"]) else None,
+                "cape_tr": round(float(cur["cape_tr"]), 2) if pd.notna(cur["cape_tr"]) else None,
+                "cape_12": round(float(cur["cape_12"]), 2) if pd.notna(cur["cape_12"]) else None,
+                "cape_24": round(float(cur["cape_24"]), 2) if pd.notna(cur["cape_24"]) else None,
+                "ntm_yoy": round(yoy_val, 1),
+                "ntm_chg_13w": round(chg_13w, 4),
+            },
+            "stats": {
+                "ntm_pe": ntm_st,
+                "ltm_pe": ltm_st,
+                "cape_tr": ctr_st,
+                "cape_12": c12_st,
+                "cape_24": c24_st,
+            },
+            "diagnosis": diag,
+            "series": {
+                "dates": [d.strftime("%Y-%m-%d") for d in sub.index],
+                "px": _rlist(sub["px"], 2),
+                "ntm_eps": _rlist(sub["ntm_eps"], 2),
+                "ltm_eps": _rlist(sub["ltm_eps"], 2),
+                "river_low": _rlist(sub["ntm_eps"] * m_low, 1),
+                "river_mid": _rlist(sub["ntm_eps"] * m_mid, 1),
+                "river_high": _rlist(sub["ntm_eps"] * m_high, 1),
+                "ltm_pe": _rlist(sub["ltm_pe"], 2),
+                "ntm_pe": _rlist(sub["ntm_pe"], 2),
+                "cape_tr": _rlist(sub["cape_tr"], 2),
+                "cape_12": _rlist(sub["cape_12"], 2),
+                "cape_24": _rlist(sub["cape_24"], 2),
+                "ntm_yoy": _rlist(sub["ntm_yoy"], 1),
+            },
+        }
+
+    return result
+
+
 def _env_flag(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -1325,6 +1572,7 @@ def main(
     major_events = extract_major_rebalances(bt, threshold=0.25, cooldown_days=20)
     radar_snapshot = build_radar_snapshot(close, bench_idx)
     signal_monitor = detect_signal_mutations(bt, close, bench_idx, radar_snapshot)
+    valuation_payload = build_valuation_payload(close)
 
     bt_oos = bt.loc["2016-01-01":]
     oos_metrics = {
@@ -1412,6 +1660,7 @@ def main(
             "regime": get_regime(float(latest_row["S"]), bool(latest_row["cash_mode"])),
         },
         "radar": radar_snapshot,
+        "valuation": valuation_payload,
         "signal_monitor": signal_monitor,
         "metrics": metrics_obj,
         "oos_metrics": oos_metrics,

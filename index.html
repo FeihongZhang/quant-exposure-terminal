@@ -374,6 +374,35 @@
     </div>
   </section>
 
+  <!-- Fundamental Earnings & Valuation River (NDX & SOX · Bloomberg Weekly) -->
+  <section id="valuationSection" class="card p-5 space-y-4 border-indigo-500/30">
+    <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-900/60 text-indigo-300 border border-indigo-700/60">基本面赔率锚</span>
+          <h2 class="text-sm font-semibold text-white">NDX &amp; SOX 盈利预期河道与多期限估值（LTM / NTM / 5y CAPE）</h2>
+        </div>
+        <div id="valMetaNote" class="text-xs text-gray-400 mono">数据源：Bloomberg 周频盈利底座（2011 预热 · 2016–至今展示）</div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <span class="text-gray-400 mr-1">估值视窗：</span>
+        <button data-vpreset="3y" class="val-preset-btn px-2 py-0.5 rounded border border-gray-700 text-gray-300 hover:bg-gray-800">近3年</button>
+        <button data-vpreset="5y" class="val-preset-btn px-2 py-0.5 rounded border border-gray-700 text-gray-300 hover:bg-gray-800">近5年</button>
+        <button data-vpreset="all" class="val-preset-btn filter-btn active px-2 py-0.5 rounded border border-gray-700 text-gray-300">10年全览</button>
+      </div>
+    </div>
+
+    <div id="valuationGrid" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
+
+    <div class="pt-3 border-t border-gray-800 text-xs text-gray-400 flex flex-col md:flex-row md:items-center justify-between gap-2 leading-relaxed">
+      <div>
+        <span class="text-gray-200 font-medium">口径说明：</span>
+        估值河道 = NTM 一致预期盈利 (BEST_EPS 1BF) × 历史关键倍数；5y CAPE 分别采用过去 5 年实际盈利均值 (trailing)、近 4 年实际 + 未来 1 年预期 (n12m)、近 3 年实际 + 未来 2 年预期 (n24m) 计算。
+      </div>
+      <div class="text-gray-500 mono shrink-0">点击图例可单独显隐曲线 · 滚轮缩放 / 拖动</div>
+    </div>
+  </section>
+
   <!-- Equity & Drawdown Charts -->
   <section class="card p-5 space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1915,6 +1944,382 @@
       ].join('');
     }
 
+    let VAL_CHARTS = [];
+    let VAL_SERIES_LEN = {};
+
+    const valBandPlugin = {
+      id: 'valBand',
+      beforeDatasetsDraw(chart, args, opts) {
+        if (!opts || opts.lower == null || opts.upper == null) return;
+        const { ctx, chartArea, scales } = chart;
+        const yScale = scales.y;
+        if (!chartArea || !yScale) return;
+        const yTop = Math.max(chartArea.top, yScale.getPixelForValue(opts.upper));
+        const yBot = Math.min(chartArea.bottom, yScale.getPixelForValue(opts.lower));
+        ctx.save();
+        if (yBot > yTop) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+          ctx.fillRect(chartArea.left, yTop, chartArea.right - chartArea.left, yBot - yTop);
+        }
+        if (opts.mean != null) {
+          const yMean = yScale.getPixelForValue(opts.mean);
+          if (yMean >= chartArea.top && yMean <= chartArea.bottom) {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(chartArea.left, yMean);
+            ctx.lineTo(chartArea.right, yMean);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+            const lbl = `10Y NTM 均值 ${opts.mean.toFixed(1)}x`;
+            ctx.font = '10px ui-monospace, monospace';
+            const tw = ctx.measureText(lbl).width + 8;
+            const lx = chartArea.left + 6;
+            const ly = Math.max(chartArea.top + 4, yMean - 15);
+            ctx.fillRect(lx, ly, tw, 13);
+            ctx.fillStyle = 'rgba(125, 211, 252, 0.95)';
+            ctx.textAlign = 'left';
+            ctx.fillText(lbl, lx + 4, ly + 10);
+          }
+        }
+        ctx.restore();
+      }
+    };
+
+    function renderValuation(valData) {
+      const section = document.getElementById('valuationSection');
+      const grid = document.getElementById('valuationGrid');
+      if (!section || !grid) return;
+      if (!valData || !valData.indices || !Object.keys(valData.indices).length) {
+        section.classList.add('hidden');
+        return;
+      }
+      section.classList.remove('hidden');
+
+      VAL_CHARTS.forEach(c => { try { c.chart.destroy(); } catch (_) {} });
+      VAL_CHARTS = [];
+      VAL_SERIES_LEN = {};
+
+      const bridgeText = valData.is_live_bridged
+        ? `Bloomberg EPS 截至 ${valData.bbg_eps_as_of} · 最新价格自动衔接至 ${valData.latest_price_date} 收盘`
+        : `Bloomberg 周频数据截至 ${valData.bbg_eps_as_of}`;
+      document.getElementById('valMetaNote').textContent = `${bridgeText} ｜ 含 5 年盈利平滑预热（2011–至今）`;
+
+      const keys = ['ndx', 'sox'].filter(k => valData.indices[k]);
+      const badgeClsMap = {
+        ok: 'bg-emerald-950/80 text-emerald-300 border-emerald-700/70',
+        warn: 'bg-amber-950/80 text-amber-300 border-amber-700/70',
+        danger: 'bg-rose-950/80 text-rose-300 border-rose-700/70',
+        normal: 'bg-sky-950/80 text-sky-300 border-sky-700/70',
+      };
+
+      const guideMap = {
+        ndx: '关注三条河道斜率：若价格跌破 23x 甚至靠近 19x 下沿，但 NTM EPS 河道仍稳步上倾，多为估值消化；若河道走平拐头则谨防杀盈利。',
+        sox: '半导体强周期规律：景气顶峰往往 NTM P/E 极低但 5y CAPE 极高。必须同时盯紧「河道斜率（是否砍单下修）」与「5y CAPE」防周期顶峰伪便宜。',
+      };
+
+      grid.innerHTML = keys.map(k => {
+        const item = valData.indices[k];
+        const lt = item.latest;
+        const st = item.stats || {};
+        const diag = item.diagnosis || {};
+        const [mLow, mMid, mHigh] = item.river_multiples;
+        const ntmPct = st.ntm_pe?.pct_rank != null ? `${(st.ntm_pe.pct_rank * 100).toFixed(1)}% 分位` : '--';
+        const ltmPct = st.ltm_pe?.pct_rank != null ? `${(st.ltm_pe.pct_rank * 100).toFixed(0)}% 分位` : '--';
+        const ctrPct = st.cape_tr?.pct_rank != null ? `${(st.cape_tr.pct_rank * 100).toFixed(0)}% 分位` : '--';
+        const ntmClr = (st.ntm_pe?.pct_rank ?? 0.5) <= 0.2 ? 'text-emerald-400' : ((st.ntm_pe?.pct_rank ?? 0.5) >= 0.8 ? 'text-rose-400' : 'text-sky-300');
+        const ctrClr = (st.cape_tr?.pct_rank ?? 0.5) >= 0.75 ? 'text-amber-300' : 'text-purple-300';
+        const yoyCls = lt.ntm_yoy >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        const rev13Cls = lt.ntm_chg_13w >= 0 ? 'text-emerald-300' : 'text-rose-400';
+        const bCls = badgeClsMap[diag.level] || badgeClsMap.normal;
+
+        return `
+          <div class="p-4 rounded-xl bg-gray-900/80 border border-gray-800 space-y-3.5">
+            <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+              <div>
+                <div class="text-sm font-semibold text-white flex items-center gap-2">
+                  <span>${item.name}</span>
+                  <span class="mono text-xs text-gray-400 font-normal">${lt.px.toLocaleString('en-US', { maximumFractionDigits: 1 })}</span>
+                </div>
+                <div class="text-[11px] text-gray-400 mt-0.5 mono">
+                  河道 ${mLow}x/${mMid}x/${mHigh}x · NTM 均 ${st.ntm_pe?.mean?.toFixed(1) ?? '--'}x (±1σ ${st.ntm_pe?.band_lower?.toFixed(1) ?? '--'}~${st.ntm_pe?.band_upper?.toFixed(1) ?? '--'}x)
+                </div>
+              </div>
+              <span class="self-start px-2.5 py-1 rounded-full text-[11px] font-semibold border whitespace-nowrap ${bCls}">${diag.label || '--'}</span>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center bg-gray-950/75 rounded-lg p-2.5 border border-gray-800/80 mono">
+              <div>
+                <div class="text-[10px] text-gray-400 font-sans">NTM P/E</div>
+                <div class="text-sm font-bold mt-0.5 ${ntmClr}">${lt.ntm_pe.toFixed(1)}x</div>
+                <div class="text-[10px] text-gray-500 font-sans">${ntmPct}</div>
+              </div>
+              <div>
+                <div class="text-[10px] text-gray-400 font-sans">LTM P/E</div>
+                <div class="text-sm font-bold mt-0.5 text-emerald-300">${lt.ltm_pe.toFixed(1)}x</div>
+                <div class="text-[10px] text-gray-500 font-sans">${ltmPct}</div>
+              </div>
+              <div>
+                <div class="text-[10px] text-gray-400 font-sans">5y CAPE (trailing)</div>
+                <div class="text-sm font-bold mt-0.5 ${ctrClr}">${lt.cape_tr != null ? lt.cape_tr.toFixed(1) + 'x' : '--'}</div>
+                <div class="text-[10px] text-gray-500 font-sans">${ctrPct}</div>
+              </div>
+              <div>
+                <div class="text-[10px] text-gray-400 font-sans">5y CAPE (n12/n24)</div>
+                <div class="text-xs font-bold mt-1 text-pink-300">${lt.cape_12 != null ? lt.cape_12.toFixed(1) : '--'} / ${lt.cape_24 != null ? lt.cape_24.toFixed(1) : '--'}x</div>
+                <div class="text-[10px] text-gray-500 font-sans">前瞻平滑</div>
+              </div>
+              <div class="col-span-2 sm:col-span-1">
+                <div class="text-[10px] text-gray-400 font-sans">NTM EPS 增速</div>
+                <div class="text-sm font-bold mt-0.5 ${yoyCls}">${lt.ntm_yoy >= 0 ? '+' : ''}${lt.ntm_yoy.toFixed(0)}%</div>
+                <div class="text-[10px] ${rev13Cls} font-sans">13W ${lt.ntm_chg_13w >= 0 ? '+' : ''}${(lt.ntm_chg_13w * 100).toFixed(1)}%</div>
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-[11px] text-gray-400">
+                <span>① 对数坐标价格 &amp; NTM EPS 估值河道（背景柱 = NTM EPS 同比增速）</span>
+                <span class="mono text-gray-500">NTM EPS: ${lt.ntm_eps.toFixed(1)}</span>
+              </div>
+              <div class="h-60 cursor-grab active:cursor-grabbing"><canvas id="valRiver_${k}"></canvas></div>
+            </div>
+
+            <div class="space-y-1 pt-1 border-t border-gray-800/70">
+              <div class="flex items-center justify-between text-[11px] text-gray-400">
+                <span>② 多期限市盈率（NTM / LTM / 5y CAPE 三线 · 阴影为 NTM P/E ±1σ）</span>
+                <span class="mono text-gray-500">N24M P/E: ${lt.n24m_pe != null ? lt.n24m_pe.toFixed(1) + 'x' : '--'}</span>
+              </div>
+              <div class="h-56 cursor-grab active:cursor-grabbing"><canvas id="valPe_${k}"></canvas></div>
+            </div>
+
+            <div class="text-xs text-gray-200 bg-gray-800/60 rounded-lg p-2.5 leading-relaxed border-l-2" style="border-color:${diag.color || '#38bdf8'}">
+              ${diag.summary || '--'}
+            </div>
+            <div class="text-[11px] text-gray-400 leading-relaxed">
+              • <span class="text-gray-200 font-medium">${item.short_name} 解读要点：</span>${guideMap[k] || ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      keys.forEach(k => {
+        const item = valData.indices[k];
+        const s = item.series;
+        const st = item.stats || {};
+        const [mLow, mMid, mHigh] = item.river_multiples;
+        const n = s.dates.length;
+        VAL_SERIES_LEN[k] = n;
+
+        // Chart 1: Log Price & NTM Valuation River + subtle NTM EPS YoY background bars
+        const riverChart = new Chart(document.getElementById(`valRiver_${k}`), {
+          type: 'line',
+          data: {
+            labels: s.dates,
+            datasets: [
+              {
+                label: `${mHigh}x`,
+                data: s.river_high,
+                borderColor: 'rgba(251, 146, 60, 0.85)',
+                borderWidth: 1.3,
+                pointRadius: 0,
+                fill: false,
+                yAxisID: 'y',
+                order: 3,
+              },
+              {
+                label: `${mMid}x`,
+                data: s.river_mid,
+                borderColor: 'rgba(250, 204, 21, 0.85)',
+                borderWidth: 1.3,
+                borderDash: [4, 3],
+                pointRadius: 0,
+                backgroundColor: 'rgba(250, 204, 21, 0.06)',
+                fill: '-1',
+                yAxisID: 'y',
+                order: 4,
+              },
+              {
+                label: `${mLow}x`,
+                data: s.river_low,
+                borderColor: 'rgba(236, 72, 153, 0.85)',
+                borderWidth: 1.3,
+                pointRadius: 0,
+                backgroundColor: 'rgba(236, 72, 153, 0.06)',
+                fill: '-1',
+                yAxisID: 'y',
+                order: 5,
+              },
+              {
+                label: item.short_name,
+                data: s.px,
+                borderColor: '#f8fafc',
+                borderWidth: 1.9,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                fill: false,
+                yAxisID: 'y',
+                order: 1,
+              },
+              {
+                type: 'bar',
+                label: 'NTM EPS YoY%',
+                data: s.ntm_yoy,
+                backgroundColor: s.ntm_yoy.map(v => (v != null && v < 0) ? 'rgba(244, 63, 94, 0.16)' : 'rgba(56, 189, 248, 0.12)'),
+                borderWidth: 0,
+                barPercentage: 1.0,
+                categoryPercentage: 1.0,
+                yAxisID: 'yGrowth',
+                order: 10,
+              },
+            ]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            interaction: { mode: 'index', intersect: false },
+            scales: {
+              y: {
+                type: 'logarithmic',
+                grid: { color: '#1f2937' },
+                ticks: {
+                  color: '#9ca3af',
+                  maxTicksLimit: 6,
+                  callback: v => Number(v) >= 1000 ? `${(Number(v) / 1000).toFixed(Number(v) >= 10000 ? 0 : 1)}k` : Number(v).toFixed(0)
+                }
+              },
+              yGrowth: {
+                position: 'right',
+                grid: { display: false },
+                ticks: {
+                  color: '#64748b',
+                  maxTicksLimit: 5,
+                  callback: v => `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(0)}%`
+                }
+              },
+              x: {
+                min: 0,
+                max: n - 1,
+                grid: { display: false },
+                ticks: { color: '#9ca3af', maxTicksLimit: 7, autoSkip: true }
+              }
+            },
+            plugins: {
+              legend: {
+                labels: { color: '#cbd5e1', boxWidth: 10, font: { size: 10 }, padding: 8 }
+              },
+              tooltip: {
+                backgroundColor: 'rgba(15, 23, 42, 0.96)',
+                borderColor: '#334155',
+                borderWidth: 1,
+                callbacks: {
+                  label: (ctx) => {
+                    const v = ctx.parsed.y;
+                    if (v == null) return '';
+                    if (ctx.dataset.yAxisID === 'yGrowth') {
+                      return ` ${ctx.dataset.label}: ${v >= 0 ? '+' : ''}${v.toFixed(1)}%`;
+                    }
+                    return ` ${ctx.dataset.label}: ${v.toLocaleString('en-US', { maximumFractionDigits: 1 })}`;
+                  },
+                  afterBody: (items) => {
+                    const idx = items[0]?.dataIndex;
+                    if (idx == null) return '';
+                    const eps = s.ntm_eps[idx];
+                    const npe = s.ntm_pe[idx];
+                    return eps != null ? [`  NTM EPS: ${eps.toFixed(2)} | NTM P/E: ${npe != null ? npe.toFixed(1) + 'x' : '--'}`] : '';
+                  }
+                }
+              },
+              zoom: {
+                limits: { x: { min: 0, max: n - 1, minRange: 26 } },
+                pan: { enabled: true, mode: 'x' },
+                zoom: { wheel: { enabled: true, speed: 0.12 }, pinch: { enabled: true }, mode: 'x' }
+              }
+            }
+          }
+        });
+
+        // Chart 2: Multi-Horizon P/E & 5y CAPE
+        const peChart = new Chart(document.getElementById(`valPe_${k}`), {
+          type: 'line',
+          plugins: [valBandPlugin],
+          data: {
+            labels: s.dates,
+            datasets: [
+              { label: 'NTM P/E', data: s.ntm_pe, borderColor: '#38bdf8', borderWidth: 2.0, pointRadius: 0, pointHoverRadius: 4, fill: false },
+              { label: 'LTM P/E', data: s.ltm_pe, borderColor: '#34d399', borderWidth: 1.4, pointRadius: 0, fill: false },
+              { label: '5y CAPE (n24m)', data: s.cape_24, borderColor: '#fb923c', borderWidth: 1.4, pointRadius: 0, fill: false },
+              { label: '5y CAPE (n12m)', data: s.cape_12, borderColor: '#f472b6', borderWidth: 1.4, pointRadius: 0, fill: false },
+              { label: '5y CAPE (trailing)', data: s.cape_tr, borderColor: '#a78bfa', borderWidth: 1.6, pointRadius: 0, fill: false },
+            ]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            interaction: { mode: 'index', intersect: false },
+            scales: {
+              y: {
+                grid: { color: '#1f2937' },
+                ticks: { color: '#9ca3af', callback: v => `${Number(v).toFixed(0)}x` }
+              },
+              x: {
+                min: 0,
+                max: n - 1,
+                grid: { display: false },
+                ticks: { color: '#9ca3af', maxTicksLimit: 7, autoSkip: true }
+              }
+            },
+            plugins: {
+              legend: {
+                labels: { color: '#cbd5e1', boxWidth: 10, font: { size: 10 }, padding: 8 }
+              },
+              valBand: {
+                mean: st.ntm_pe?.mean,
+                lower: st.ntm_pe?.band_lower,
+                upper: st.ntm_pe?.band_upper,
+              },
+              tooltip: {
+                backgroundColor: 'rgba(15, 23, 42, 0.96)',
+                borderColor: '#334155',
+                borderWidth: 1,
+                callbacks: {
+                  label: (ctx) => {
+                    const v = ctx.parsed.y;
+                    return v != null ? ` ${ctx.dataset.label}: ${v.toFixed(1)}x` : '';
+                  }
+                }
+              },
+              zoom: {
+                limits: { x: { min: 0, max: n - 1, minRange: 26 } },
+                pan: { enabled: true, mode: 'x' },
+                zoom: { wheel: { enabled: true, speed: 0.12 }, pinch: { enabled: true }, mode: 'x' }
+              }
+            }
+          }
+        });
+
+        VAL_CHARTS.push({ key: k, chart: riverChart }, { key: k, chart: peChart });
+      });
+
+      document.querySelectorAll('.val-preset-btn').forEach(btn => {
+        btn.onclick = () => {
+          const p = btn.dataset.vpreset;
+          const weeksMap = { '3y': 156, '5y': 260 };
+          VAL_CHARTS.forEach(({ key, chart }) => {
+            const len = VAL_SERIES_LEN[key] || 0;
+            if (len <= 1) return;
+            const sIdx = p === 'all' ? 0 : Math.max(0, len - (weeksMap[p] || len));
+            chart.zoomScale('x', { min: sIdx, max: len - 1 }, 'none');
+          });
+          document.querySelectorAll('.val-preset-btn').forEach(b => b.classList.remove('filter-btn', 'active'));
+          btn.classList.add('filter-btn', 'active');
+        };
+      });
+    }
+
     async function init() {
       try {
         const res = await fetch(`./data/latest_data.json?t=${Date.now()}`);
@@ -1969,6 +2374,7 @@
         renderDailyChange(data);
         renderFactorBars(l.scores, l.factor_details, l.factor_stats, data.daily_net);
         renderRadar(data.radar, data.daily_net);
+        renderValuation(data.valuation);
         updateHedgeCalc();
         renderCharts(data);
         bindNetToolbar();
