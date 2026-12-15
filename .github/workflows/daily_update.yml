@@ -1,11 +1,9 @@
 name: Daily Quant Exposure Update
 
 on:
-  schedule:
-    # 周一至周五 UTC 21:27（对应美东盘后：冬令时 16:27 / 夏令时 17:27；北京时间周二至周六早 05:27）
-    # 错峰避开 UTC 00:00 拥堵高峰，美股正式收盘后第一时间推送主模型与 VIX 信号
-    - cron: '27 21 * * 1-5'
-  workflow_dispatch: # 允许在 GitHub 页面手动一键触发与通道测试
+  # 定时调度已迁移至外部 cron-job.org（每周二至周六北京时间 05:27 准点调用 workflow_dispatch），
+  # 彻底绕开 GitHub Actions 免费仓库自带 schedule 动辄 15–24 小时的排队延迟。
+  workflow_dispatch: # 外部定时准点触发 & GitHub 页面手动一键触发与通道测试
     inputs:
       test_alert:
         description: '发送飞书/Telegram 测试卡片验证通道（不修改去重状态）'
