@@ -47,6 +47,9 @@ ALERT_CONFIG = {
     "cash_rv20_near_enter": 0.42,    # P2: S<0 时 RV20 逼近 45% 全现金触发线
     "cash_rv20_near_exit": 0.48,     # P2: 全现金模式下 RV20 回落接近 45% 解除线
     "cash_s_near_exit": -0.05,       # P2: 全现金模式下 S 接近 0 解除线
+    "pat_expires_at": "2027-12-15",  # cron-job.org 所用 GitHub Fine-grained PAT 到期日
+    "pat_warn_days": 14,             # 到期前 14 天内在所有飞书卡片顶部附带续期提醒
+    "pat_urgent_days": 2,            # 最后 2 天即使无行情突变也单独触发飞书提醒
 }
 
 CONFIG = {
@@ -738,14 +741,64 @@ def _sign_feishu_payload(body: dict, secret: str) -> dict:
     return signed
 
 
-def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
-    """构建飞书富文本交互卡片（支持 P0/P1 信号突变、周六心跳周报、通道测试）"""
+def _get_pat_expiry_notice(now_bjt: datetime = None) -> dict:
+    """检查外部定时任务 GitHub PAT 是否临近到期（默认提前 14 天提示，最后 2 天强提醒）"""
+    exp_str = (os.getenv("PAT_EXPIRES_AT") or ALERT_CONFIG.get("pat_expires_at") or "").strip()
+    if not exp_str:
+        return None
+    try:
+        exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+    now_bjt = now_bjt or datetime.now(BJT)
+    days_left = (exp_date - now_bjt.date()).days
+    warn_days = int(ALERT_CONFIG.get("pat_warn_days", 14))
+    urgent_days = int(ALERT_CONFIG.get("pat_urgent_days", 2))
+    if days_left > warn_days:
+        return None
+
+    gh_url = "https://github.com/settings/personal-access-tokens"
+    cron_url = "https://console.cron-job.org"
+    if days_left > 0:
+        feishu_md = (
+            f"🔑 **【GitHub Token 即将到期】**\n"
+            f"cron-job.org 定时触发所用的 `quant-exposure-cron-trigger` 将于 **{exp_str}** 到期（剩余 **{days_left} 天**）。\n"
+            f"请前往 [GitHub Token 设置页]({gh_url}) 点击 Regenerate 续期，并同步更新至 [cron-job.org]({cron_url})（约 20 秒）。"
+        )
+        plain_text = (
+            f"🔑 [Token 到期提醒] quant-exposure-cron-trigger 将于 {exp_str} 到期（剩余 {days_left} 天），"
+            f"请前往 {gh_url} 续期并更新至 {cron_url}"
+        )
+    else:
+        feishu_md = (
+            f"🚨 **【GitHub Token 今日/已到期】**\n"
+            f"`quant-exposure-cron-trigger` 到期日为 **{exp_str}**（已剩 {days_left} 天），可能导致自动触发返回 401！\n"
+            f"请立即前往 [GitHub Token 设置页]({gh_url}) 重新生成并更新至 [cron-job.org]({cron_url})。"
+        )
+        plain_text = (
+            f"🚨 [Token 已到期] quant-exposure-cron-trigger 到期日为 {exp_str}，"
+            f"请立即前往 {gh_url} 重新生成并更新至 {cron_url}"
+        )
+
+    return {
+        "expires_at": exp_str,
+        "days_left": days_left,
+        "urgent": days_left <= urgent_days,
+        "feishu_md": feishu_md,
+        "plain_text": plain_text,
+    }
+
+
+def build_feishu_card(payload: dict, mode: str = "alert", now_bjt: datetime = None) -> dict:
+    """构建飞书富文本交互卡片（支持 P0/P1 信号突变、周六心跳周报、通道测试、Token 到期提醒）"""
     latest = payload["latest"]
     radar = payload["radar"]
     monitor = payload["signal_monitor"]
     prev = monitor["prev_snapshot"]
     events = monitor["events"]
     highest = monitor["highest_level"]
+    pat_notice = _get_pat_expiry_notice(now_bjt)
 
     cr = radar["credit"]
     vt = radar["vix_term"]
@@ -755,9 +808,12 @@ def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
     if mode == "test":
         title = f"🧪 [测试卡片] Tech/AI 量化敞口信号告警通道 ({latest['date']})"
         template = "turquoise"
+    elif mode == "pat_expiry":
+        title = f"🔑 [Token 续期提醒] GitHub 定时触发 Token 即将到期 ({latest['date']})"
+        template = "red" if (pat_notice and pat_notice["days_left"] <= 0) else "orange"
     elif mode == "heartbeat":
         title = f"📡 [周报心跳] Tech/AI 量化敞口监测正常运行 ({latest['date']})"
-        template = "blue"
+        template = "orange" if pat_notice else "blue"
     elif highest == "P0":
         p0_dirs = {e["direction"] for e in events if e["level"] == "P0"}
         template = "green" if p0_dirs == {"bullish"} else "red"
@@ -777,6 +833,11 @@ def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
         events_md = (
             "**【通道验证】**\n"
             "✅ 飞书 Webhook 与富文本卡片渲染正常。以下展示最新交易日实盘状态快照："
+        )
+    elif mode == "pat_expiry":
+        events_md = (
+            "**【当前市场状态】**\n"
+            "✅ 本交易日无新增 P0/P1 信号突变，本条消息专为提醒续期 GitHub Token 发送。"
         )
     else:
         events_md = (
@@ -800,7 +861,11 @@ def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
         else f"**{latest['target_gross']:.1%}**"
     )
 
-    elements = [
+    elements = []
+    if pat_notice:
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": pat_notice["feishu_md"]}})
+        elements.append({"tag": "hr"})
+    elements.extend([
         {"tag": "div", "text": {"tag": "lark_md", "content": events_md}},
         {"tag": "hr"},
         {
@@ -899,7 +964,7 @@ def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
                 }
             ],
         },
-    ]
+    ])
 
     return {
         "msg_type": "interactive",
@@ -914,7 +979,7 @@ def build_feishu_card(payload: dict, mode: str = "alert") -> dict:
     }
 
 
-def build_plain_text_message(payload: dict, mode: str = "alert") -> str:
+def build_plain_text_message(payload: dict, mode: str = "alert", now_bjt: datetime = None) -> str:
     latest = payload["latest"]
     radar = payload["radar"]
     monitor = payload["signal_monitor"]
@@ -923,15 +988,20 @@ def build_plain_text_message(payload: dict, mode: str = "alert") -> str:
     vt = radar["vix_term"]
     cr = radar["credit"]
     vt_str = f"{vt['ratio']:.3f}" if vt["ratio"] is not None else "--"
+    pat_notice = _get_pat_expiry_notice(now_bjt)
 
     if mode == "test":
         header = f"🧪 [测试推送] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
+    elif mode == "pat_expiry":
+        header = f"🔑 [Token 续期提醒] GitHub 定时触发 Token 即将到期 ({latest['date']})"
     elif mode == "heartbeat":
         header = f"📡 [周报心跳] Tech/AI 量化敞口监测正常运行 ({latest['date']})"
     else:
         header = f"🚨 [{monitor['highest_level']} 信号突变] Tech/AI 量化敞口终端 {CONFIG['model_version']} ({latest['date']})"
 
     lines = [header]
+    if pat_notice:
+        lines.append(pat_notice["plain_text"])
     if events:
         lines.append("【触发事件】")
         for e in events:
@@ -1083,7 +1153,7 @@ def send_notifications(
             save_alert_state(state)
         return
 
-    # 3. 周六早间心跳周报（确认云端哨兵存活）
+    # 3. 周六早间心跳周报（确认云端哨兵存活；到期前 14 天会自动附带 Token 续期提醒）
     if is_saturday_bjt or force_heartbeat:
         if state.get("last_heartbeat_week") == current_week_key and not force_notify:
             print(f"Weekly heartbeat for {current_week_key} already sent; skipping.")
@@ -1091,6 +1161,23 @@ def send_notifications(
             print(f"Dispatching weekly Saturday heartbeat for {current_week_key}...")
             if dispatch_channels(payload, mode="heartbeat", dry_run=dry_run) and not dry_run:
                 state["last_heartbeat_week"] = current_week_key
+        if not dry_run:
+            save_alert_state(state)
+        return
+
+    # 3.5 Token 到期前最后 2 天强提醒（即使无行情突变且非周六，每天提醒一次直到续期）
+    pat_notice = _get_pat_expiry_notice(now_bjt)
+    today_bjt_str = now_bjt.strftime("%Y-%m-%d")
+    if pat_notice and pat_notice["urgent"]:
+        if state.get("last_pat_urgent_date") == today_bjt_str and not force_notify:
+            print(f"Urgent PAT expiry reminder for {today_bjt_str} already sent; skipping.")
+        else:
+            print(
+                f"GitHub PAT expires on {pat_notice['expires_at']} "
+                f"({pat_notice['days_left']} day(s) left); dispatching urgent reminder..."
+            )
+            if dispatch_channels(payload, mode="pat_expiry", dry_run=dry_run) and not dry_run:
+                state["last_pat_urgent_date"] = today_bjt_str
         if not dry_run:
             save_alert_state(state)
         return
