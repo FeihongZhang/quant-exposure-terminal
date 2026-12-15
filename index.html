@@ -60,24 +60,24 @@
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
       <div class="flex items-center gap-2.5 flex-wrap">
         <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-sky-900/60 text-sky-300 border border-sky-700/50">策略简介</span>
-        <h2 class="text-sm font-semibold text-white">第一性原理极简架构：只看「市场共识」管方向，只看「波动率」管杠杆</h2>
+        <h2 class="text-sm font-semibold text-white">第一性原理三层架构：市场共识管方向 · 波动率管杠杆 · 雷达与估值管赔率</h2>
       </div>
       <button id="btnToggleIntro" class="self-start sm:self-auto px-2.5 py-1 text-xs rounded border border-gray-700 text-gray-300 hover:bg-gray-800">收起简介</button>
     </div>
 
     <div id="introBody" class="space-y-4">
       <p class="text-xs md:text-sm text-gray-300 leading-relaxed">
-        本系统面向美股 AI / 科技 <span class="text-white font-medium">Long-Biased 多空组合</span>，将「个股 Alpha 研究」与「市场 Beta / 杠杆管理」解耦。以 <span class="mono text-sky-300">70% QQQ + 30% ^SOX</span> 为基准观测锚，通过<span class="text-white font-medium">仅 2 个纯市场共识因子</span>平滑输出 <span class="text-amber-300 font-medium">Target Net（-25% ~ +120%）</span>，并由独立波动率规则灵活管控 <span class="text-sky-300 font-medium">Target Gross（0% ~ 150%）</span>：常规期保留高确信 AI 多头并用 <span class="mono text-gray-100">QQQ / MNQ</span> 对冲缺口；当<span class="text-purple-300 font-medium">共识转弱（S&lt;0）且 20 日波动率 &gt;45%</span> 时触发<span class="text-purple-300 font-medium">「全现金观望模式」</span>，直接清仓至 Gross 0% / Net 0% 吃美债息、彻底避开多空双杀。
+        本系统面向美股 AI / 科技 <span class="text-white font-medium">Long-Biased 多空组合</span>，将「个股 Alpha 研究」与「市场 Beta / 杠杆管理」解耦。主模型以 <span class="mono text-sky-300">70% QQQ + 30% ^SOX</span> 为基准锚，仅靠 <span class="text-white font-medium">2 个市场共识因子</span> 输出 <span class="text-amber-300 font-medium">Target Net（-25% ~ +120%）</span>，并由独立波动率规则管控 <span class="text-sky-300 font-medium">Target Gross（0% ~ 150%）</span>，在 <span class="text-purple-300 font-medium">S&lt;0 且 RV20&gt;45%</span> 时切入<span class="text-purple-300 font-medium">「全现金观望模式」</span>；主公式之外独立挂载<span class="text-amber-200 font-medium">信用利差 / VIX 期限雷达</span>与<span class="text-indigo-300 font-medium"> NDX / SOX 盈利河道及 5y CAPE 赔率锚</span>，形成「趋势 × 流动性 × 估值」三维互验。
       </p>
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs leading-relaxed">
         <!-- Box 1: Architecture -->
         <div class="p-3.5 rounded-lg bg-gray-900/70 border border-gray-800 space-y-1.5">
-          <div class="font-semibold text-sky-300">① 最小化因果公式（含灵活全现金风控）</div>
+          <div class="font-semibold text-sky-300">① 主模型：最小化因果公式（含全现金风控）</div>
           <ul class="space-y-1 text-gray-300 list-disc list-inside">
-            <li><span class="text-white">绝对共识（65%）</span>：科技基准相对 200D 均线距离 + 50/200 均线结构——全市场真金白银是否在持续买入科技。</li>
+            <li><span class="text-white">绝对共识（65%）</span>：科技基准相对 200D 均线距离 + 50/200 结构——全市场真金白银是否在持续买入科技。</li>
             <li><span class="text-white">相对共识（35%）</span>：<span class="mono">Tech / ^GSPC</span> 相对 150D 均线——风险资金是在向科技集中，还是在撤离科技。</li>
-            <li><span class="text-white">杠杆与全现金模式</span>：常规 Gross 由 <span class="mono">28% / RV20</span> 缩放至 <span class="mono">0%~150%</span>；若 <span class="mono text-purple-300">S&lt;0 且 RV20&gt;45%</span> 则强制切入 <span class="mono text-purple-300">Gross 0% / Net 0%</span> 全现金观望。</li>
+            <li><span class="text-white">杠杆与全现金</span>：常规 Gross 由 <span class="mono">28% / RV20</span> 缩放至 <span class="mono">0%~150%</span>（上限非下限）；若 <span class="mono text-purple-300">S&lt;0 且 RV20&gt;45%</span> 则强制空仓吃短债息。</li>
           </ul>
         </div>
 
@@ -86,18 +86,18 @@
           <div class="font-semibold text-emerald-400">② 核心长处 · 什么时候最有效</div>
           <ul class="space-y-1 text-gray-300 list-disc list-inside">
             <li><span class="text-white">极简抗过拟合</span>：结构透明、年化换手仅 <span class="mono">~1.8x</span>，实盘执行成本极低。</li>
-            <li><span class="text-white">拥有“空仓期权”</span>：在历史上最危险的 ~7.6% 极端高波转弱期直接空仓吃短债息，几乎零收益损耗却彻底免于多空双杀。</li>
-            <li><span class="text-white">大牛不踏空、慢熊自然翻空</span>：顺风期给足最高 +120% Net / 150% Gross，慢熊低波期自然切入净空保护净值。</li>
+            <li><span class="text-white">拥有“空仓期权”</span>：在历史上最危险的 ~7.8% 极端高波转弱期直接空仓吃短债息，几乎零收益损耗却免于多空双杀。</li>
+            <li><span class="text-white">大牛不踏空、慢熊自然翻空</span>：顺风期给足最高 +120% Net / 150% Gross，低波慢熊期自然切入净空保护净值。</li>
           </ul>
         </div>
 
-        <!-- Box 3: Weaknesses -->
-        <div class="p-3.5 rounded-lg bg-rose-950/20 border border-rose-900/50 space-y-1.5">
-          <div class="font-semibold text-rose-400">③ 短板与代价 · 何时借助下方辅助雷达</div>
+        <!-- Box 3: Decision Aids -->
+        <div class="p-3.5 rounded-lg bg-indigo-950/25 border border-indigo-900/50 space-y-1.5">
+          <div class="font-semibold text-indigo-300">③ 独立外挂 · 如何结合雷达与估值赔率锚</div>
           <ul class="space-y-1 text-gray-300 list-disc list-inside">
-            <li><span class="text-white">2008 式信贷冻结初期</span>：纯共识主模型在信贷崩盘最初几周略慢，需参考下方<span class="text-white">「信用利差雷达」</span>提前减仓。</li>
-            <li><span class="text-white">极端高波后的极速 V 反</span>：全现金模式在暴跌末端极度安全，但重新入场需结合<span class="text-white">「VIX/VIX3M 雷达」</span>倒挂解除信号防踏空。</li>
-            <li><span class="text-white">Target Gross 是上限非下限</span>：震荡期若无高确信个股空头，不必凑满 Gross，仅保留核心仓位即可。</li>
+            <li><span class="text-rose-300">信用利差雷达（防信贷抽水）</span>：2008 式信贷收缩初期主模型略慢，红灯（<span class="mono">&lt;-1.5%</span>）时可提前手动压降 Net/Gross。</li>
+            <li><span class="text-amber-300">VIX/VIX3M 雷达（防追空与踏空）</span>：倒挂 <span class="mono">≥1.03</span> 严禁追空；倒挂解除回落 <span class="mono">&lt;0.94</span> 且站回 50D 线辅助确认右侧回补。</li>
+            <li><span class="text-indigo-200">NDX / SOX 估值河道（辨杀估值 vs 杀盈利）</span>：盯紧 NTM EPS 河道斜率、NTM P/E 十年分位与 5y CAPE 剪刀差，识别高赔率好球带、规避盈利下修陷阱。</li>
           </ul>
         </div>
       </div>
@@ -147,6 +147,15 @@
         </div>
         <div id="dailyDiffColMarket" class="space-y-1.5 divide-y divide-gray-800/60"></div>
       </div>
+    </div>
+
+    <!-- Compact Strip 4: Fundamental Valuation & Earnings Odds (NDX & SOX) -->
+    <div id="dailyDiffValWrap" class="hidden pt-2 border-t border-gray-800/80 space-y-2">
+      <div class="flex items-center justify-between text-xs">
+        <span class="font-semibold text-indigo-300">④ 基本面估值赔率变动（NDX &amp; SOX · Bloomberg 盈利底座）</span>
+        <button id="btnJumpVal" class="text-[11px] text-indigo-300/90 hover:text-indigo-200 underline decoration-indigo-500/50 underline-offset-2">查看完整估值河道 ↓</button>
+      </div>
+      <div id="dailyDiffValStrip" class="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs"></div>
     </div>
   </section>
 
@@ -1816,6 +1825,21 @@
       } else {
         summaryParts.push(`双辅助雷达灯色均维持不变。`);
       }
+
+      // Concise fundamental valuation clause in top summary
+      const valIdx = data.valuation?.indices;
+      if (valIdx && valIdx.ndx && valIdx.sox) {
+        const vn = valIdx.ndx;
+        const vs = valIdx.sox;
+        const nPct = vn.stats?.ntm_pe?.pct_rank != null ? `${(vn.stats.ntm_pe.pct_rank * 100).toFixed(1)}%分位` : '';
+        const sPct = vs.stats?.ntm_pe?.pct_rank != null ? `${(vs.stats.ntm_pe.pct_rank * 100).toFixed(1)}%分位` : '';
+        const epsTrendTxt = (vn.latest.ntm_chg_13w >= 0 && vs.latest.ntm_chg_13w >= 0)
+          ? '近 13 周盈利预期均维持上修'
+          : ((vn.latest.ntm_chg_13w < 0 || vs.latest.ntm_chg_13w < 0) ? '部分盈利预期出现下修，需留意河道斜率' : '盈利预期基本平稳');
+        summaryParts.push(
+          `基本面赔率：NDX 前瞻 P/E <span class="mono text-sky-300 font-medium">${vn.latest.ntm_pe.toFixed(1)}x</span>（${nPct}）、SOX <span class="mono text-sky-300 font-medium">${vs.latest.ntm_pe.toFixed(1)}x</span>（${sPct} / 5y CAPE <span class="mono text-amber-300">${vs.latest.cape_tr != null ? vs.latest.cape_tr.toFixed(1) + 'x' : '--'}</span>），${epsTrendTxt}。`
+        );
+      }
       document.getElementById('dailyDiffSummary').innerHTML = summaryParts.join(' ');
 
       // Events list
@@ -1942,6 +1966,69 @@
           deltaBadge(dVtRatio, fmtSigned(dVtRatio, 3), { threshold: 0.0005, invert: true })
         ),
       ].join('');
+
+      // Compact Strip 4: Fundamental Valuation Odds (NDX & SOX)
+      const valWrap = document.getElementById('dailyDiffValWrap');
+      const valStrip = document.getElementById('dailyDiffValStrip');
+      if (valWrap && valStrip && valIdx && (valIdx.ndx || valIdx.sox)) {
+        valWrap.classList.remove('hidden');
+        const jumpFn = () => {
+          const el = document.getElementById('valuationSection');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+        const btnJump = document.getElementById('btnJumpVal');
+        if (btnJump) btnJump.onclick = jumpFn;
+
+        const diagPillCls = {
+          ok: 'bg-emerald-950/80 text-emerald-300 border-emerald-700/60',
+          warn: 'bg-amber-950/80 text-amber-300 border-amber-700/60',
+          danger: 'bg-rose-950/80 text-rose-300 border-rose-700/60',
+          normal: 'bg-sky-950/80 text-sky-300 border-sky-700/60',
+        };
+        const vKeys = ['ndx', 'sox'].filter(k => valIdx[k]);
+        valStrip.innerHTML = vKeys.map(k => {
+          const item = valIdx[k];
+          const lt = item.latest;
+          const dc = item.daily_change || {};
+          const st = item.stats || {};
+          const diag = item.diagnosis || {};
+          const shortDiag = String(diag.label || '').split('（')[0].trim();
+          const pCls = diagPillCls[diag.level] || diagPillCls.normal;
+          const dPe = dc.delta_ntm_pe;
+          const peTrans = (dc.prev_ntm_pe != null && dc.curr_ntm_pe != null)
+            ? `${dc.prev_ntm_pe.toFixed(1)}x → <span class="text-white font-semibold">${dc.curr_ntm_pe.toFixed(1)}x</span>`
+            : `<span class="text-white font-semibold">${lt.ntm_pe.toFixed(1)}x</span>`;
+          const peBadge = dPe != null
+            ? deltaBadge(dPe, `${dPe >= 0 ? '+' : ''}${dPe.toFixed(2)}x`, { threshold: 0.005, invert: true })
+            : '';
+          const ntmPctTxt = st.ntm_pe?.pct_rank != null ? `${(st.ntm_pe.pct_rank * 100).toFixed(1)}%` : '--';
+          const capePctTxt = st.cape_tr?.pct_rank != null ? `${(st.cape_tr.pct_rank * 100).toFixed(0)}%` : '--';
+          const revCls = lt.ntm_chg_13w >= 0 ? 'text-emerald-300' : 'text-rose-400';
+
+          return `
+            <div data-jump-val="1" class="cursor-pointer p-3 rounded-lg bg-indigo-950/20 hover:bg-indigo-950/35 border border-indigo-900/50 transition flex flex-col gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="font-semibold text-white flex items-center gap-2 min-w-0">
+                  <span>${escHtml(item.name)}</span>
+                  <span class="mono text-[11px] text-gray-400 font-normal">NTM P/E ${peTrans}</span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  ${peBadge}
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${pCls}">${escHtml(shortDiag)}</span>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-400 mono">
+                <span>10Y 分位 <span class="text-sky-300 font-semibold">${ntmPctTxt}</span> (均 ${st.ntm_pe?.mean?.toFixed(1) ?? '--'}x)</span>
+                <span>5y CAPE <span class="text-amber-300 font-semibold">${lt.cape_tr != null ? lt.cape_tr.toFixed(1) + 'x' : '--'}</span> (${capePctTxt})</span>
+                <span>13W EPS <span class="${revCls} font-semibold">${lt.ntm_chg_13w >= 0 ? '+' : ''}${(lt.ntm_chg_13w * 100).toFixed(1)}%</span></span>
+              </div>
+            </div>
+          `;
+        }).join('');
+        valStrip.querySelectorAll('[data-jump-val]').forEach(card => card.addEventListener('click', jumpFn));
+      } else if (valWrap) {
+        valWrap.classList.add('hidden');
+      }
     }
 
     let VAL_CHARTS = [];

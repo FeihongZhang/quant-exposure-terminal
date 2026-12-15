@@ -467,6 +467,37 @@ def build_valuation_payload(
         df["ltm_3y_avg"] = df["ltm_eps"].rolling(156, min_periods=120).mean()
         df["ntm_yoy"] = (df["ntm_eps"] / df["ntm_eps"].shift(52) - 1.0) * 100.0
         df["ntm_chg_13w"] = df["ntm_eps"] / df["ntm_eps"].shift(13) - 1.0
+        weekly_ref = df.copy()
+
+        # 计算 T-1 交易日估值快照（供顶部「每日变动」模块直接对比 T-1 → T）
+        daily_diff = None
+        if len(close) >= 2 and sp["yf_ticker"] in close.columns:
+            prev_ts = close.index[-2]
+            prev_px_yf = float(close.loc[prev_ts, sp["yf_ticker"]])
+            curr_px_yf = float(close.loc[live_ts, sp["yf_ticker"]])
+            eps_ts_prev = weekly_ref.index.asof(prev_ts)
+            eps_ts_curr = weekly_ref.index.asof(live_ts)
+            if pd.notna(eps_ts_prev) and pd.notna(eps_ts_curr):
+                p_ntm_eps = float(weekly_ref.loc[eps_ts_prev, "ntm_eps"])
+                c_ntm_eps = float(weekly_ref.loc[eps_ts_curr, "ntm_eps"])
+                p_5y_eps = weekly_ref.loc[eps_ts_prev, "ltm_5y_avg"]
+                c_5y_eps = weekly_ref.loc[eps_ts_curr, "ltm_5y_avg"]
+                p_ntm_pe = prev_px_yf / p_ntm_eps if p_ntm_eps > 0 else None
+                c_ntm_pe = curr_px_yf / c_ntm_eps if c_ntm_eps > 0 else None
+                p_cape = prev_px_yf / float(p_5y_eps) if pd.notna(p_5y_eps) and float(p_5y_eps) > 0 else None
+                c_cape = curr_px_yf / float(c_5y_eps) if pd.notna(c_5y_eps) and float(c_5y_eps) > 0 else None
+                daily_diff = {
+                    "prev_date": prev_ts.strftime("%Y-%m-%d"),
+                    "curr_date": live_date,
+                    "prev_px": round(prev_px_yf, 2),
+                    "curr_px": round(curr_px_yf, 2),
+                    "prev_ntm_pe": round(p_ntm_pe, 2) if p_ntm_pe is not None else None,
+                    "curr_ntm_pe": round(c_ntm_pe, 2) if c_ntm_pe is not None else None,
+                    "delta_ntm_pe": round(c_ntm_pe - p_ntm_pe, 2) if (p_ntm_pe is not None and c_ntm_pe is not None) else None,
+                    "prev_cape_tr": round(p_cape, 2) if p_cape is not None else None,
+                    "curr_cape_tr": round(c_cape, 2) if c_cape is not None else None,
+                    "delta_cape_tr": round(c_cape - p_cape, 2) if (p_cape is not None and c_cape is not None) else None,
+                }
 
         if can_bridge and sp["yf_ticker"] in close.columns:
             live_px = float(close.loc[live_ts, sp["yf_ticker"]])
@@ -599,6 +630,7 @@ def build_valuation_payload(
                 "cape_24": c24_st,
             },
             "diagnosis": diag,
+            "daily_change": daily_diff,
             "series": {
                 "dates": [d.strftime("%Y-%m-%d") for d in sub.index],
                 "px": _rlist(sub["px"], 2),
