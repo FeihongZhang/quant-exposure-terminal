@@ -428,6 +428,13 @@ def build_valuation_payload(
             "bbg_ticker": "NDX Index",
             "yf_ticker": "^NDX",
             "river_multiples": [19, 23, 27],
+            "river_multiples_by_basis": {
+                "ntm_pe": [19, 23, 27],
+                "ltm_pe": [22, 27, 32],
+                "cape_tr": [28, 36, 44],
+                "cape_12": [25, 31, 37],
+                "cape_24": [22, 27, 31],
+            },
         },
         {
             "key": "sox",
@@ -436,6 +443,13 @@ def build_valuation_payload(
             "bbg_ticker": "SOX Index",
             "yf_ticker": "^SOX",
             "river_multiples": [15, 19, 24],
+            "river_multiples_by_basis": {
+                "ntm_pe": [15, 19, 24],
+                "ltm_pe": [15, 24, 33],
+                "cape_tr": [23, 34, 45],
+                "cape_12": [20, 27, 35],
+                "cape_24": [17, 23, 28],
+            },
         },
     ]
 
@@ -466,6 +480,7 @@ def build_valuation_payload(
         df["ltm_4y_avg"] = df["ltm_eps"].rolling(208, min_periods=160).mean()
         df["ltm_3y_avg"] = df["ltm_eps"].rolling(156, min_periods=120).mean()
         df["ntm_yoy"] = (df["ntm_eps"] / df["ntm_eps"].shift(52) - 1.0) * 100.0
+        df["ltm_yoy"] = (df["ltm_eps"] / df["ltm_eps"].shift(52) - 1.0) * 100.0
         df["ntm_chg_13w"] = df["ntm_eps"] / df["ntm_eps"].shift(13) - 1.0
         weekly_ref = df.copy()
 
@@ -514,19 +529,23 @@ def build_valuation_payload(
                 "ltm_4y_avg": float(last_row["ltm_4y_avg"]) if pd.notna(last_row["ltm_4y_avg"]) else np.nan,
                 "ltm_3y_avg": float(last_row["ltm_3y_avg"]) if pd.notna(last_row["ltm_3y_avg"]) else np.nan,
                 "ntm_yoy": float(last_row["ntm_yoy"]) if pd.notna(last_row["ntm_yoy"]) else np.nan,
+                "ltm_yoy": float(last_row["ltm_yoy"]) if pd.notna(last_row["ltm_yoy"]) else np.nan,
                 "ntm_chg_13w": float(last_row["ntm_chg_13w"]) if pd.notna(last_row["ntm_chg_13w"]) else np.nan,
             }
 
         # Multi-horizon valuation metrics (aligned with Fidelity Earnings & Valuation methodology)
+        df["eps_cape_tr"] = df["ltm_5y_avg"]
+        df["eps_cape_12"] = (4.0 * df["ltm_4y_avg"] + df["ntm_eps"]) / 5.0
+        df["eps_cape_24"] = (3.0 * df["ltm_3y_avg"] + df["ntm_eps"] + df["n24m_eps"]) / 5.0
         df["ltm_pe"] = df["px"] / df["ltm_eps"]
         df["ntm_pe"] = df["px"] / df["ntm_eps"]
         df["n24m_pe"] = df["px"] / df["n24m_eps"]
         # 5y CAPE (trailing): Price / 5-year (260w) average LTM EPS
-        df["cape_tr"] = df["px"] / df["ltm_5y_avg"]
+        df["cape_tr"] = df["px"] / df["eps_cape_tr"]
         # 5y CAPE (n12m): Price / average(4 trailing years LTM EPS + 1 forward year NTM EPS)
-        df["cape_12"] = df["px"] / ((4.0 * df["ltm_4y_avg"] + df["ntm_eps"]) / 5.0)
+        df["cape_12"] = df["px"] / df["eps_cape_12"]
         # 5y CAPE (n24m): Price / average(3 trailing years LTM EPS + NTM EPS + N24M EPS)
-        df["cape_24"] = df["px"] / ((3.0 * df["ltm_3y_avg"] + df["ntm_eps"] + df["n24m_eps"]) / 5.0)
+        df["cape_24"] = df["px"] / df["eps_cape_24"]
 
         sub = df.loc[display_start:].copy()
         m_low, m_mid, m_high = sp["river_multiples"]
@@ -606,12 +625,16 @@ def build_valuation_payload(
             "short_name": sp["short_name"],
             "bbg_ticker": sp["bbg_ticker"],
             "river_multiples": sp["river_multiples"],
+            "river_multiples_by_basis": sp["river_multiples_by_basis"],
             "latest": {
                 "date": sub.index[-1].strftime("%Y-%m-%d"),
                 "px": round(float(cur["px"]), 2),
                 "ltm_eps": round(float(cur["ltm_eps"]), 2),
                 "ntm_eps": round(float(cur["ntm_eps"]), 2),
                 "n24m_eps": round(float(cur["n24m_eps"]), 2) if pd.notna(cur["n24m_eps"]) else None,
+                "eps_cape_tr": round(float(cur["eps_cape_tr"]), 2) if pd.notna(cur["eps_cape_tr"]) else None,
+                "eps_cape_12": round(float(cur["eps_cape_12"]), 2) if pd.notna(cur["eps_cape_12"]) else None,
+                "eps_cape_24": round(float(cur["eps_cape_24"]), 2) if pd.notna(cur["eps_cape_24"]) else None,
                 "ltm_pe": round(float(cur["ltm_pe"]), 2),
                 "bbg_pe": round(float(cur["bbg_pe"]), 2) if pd.notna(cur["bbg_pe"]) else None,
                 "ntm_pe": round(float(cur["ntm_pe"]), 2),
@@ -620,6 +643,7 @@ def build_valuation_payload(
                 "cape_12": round(float(cur["cape_12"]), 2) if pd.notna(cur["cape_12"]) else None,
                 "cape_24": round(float(cur["cape_24"]), 2) if pd.notna(cur["cape_24"]) else None,
                 "ntm_yoy": round(yoy_val, 1),
+                "ltm_yoy": round(float(cur["ltm_yoy"]), 1) if pd.notna(cur["ltm_yoy"]) else None,
                 "ntm_chg_13w": round(chg_13w, 4),
             },
             "stats": {
@@ -636,6 +660,9 @@ def build_valuation_payload(
                 "px": _rlist(sub["px"], 2),
                 "ntm_eps": _rlist(sub["ntm_eps"], 2),
                 "ltm_eps": _rlist(sub["ltm_eps"], 2),
+                "eps_cape_tr": _rlist(sub["eps_cape_tr"], 2),
+                "eps_cape_12": _rlist(sub["eps_cape_12"], 2),
+                "eps_cape_24": _rlist(sub["eps_cape_24"], 2),
                 "river_low": _rlist(sub["ntm_eps"] * m_low, 1),
                 "river_mid": _rlist(sub["ntm_eps"] * m_mid, 1),
                 "river_high": _rlist(sub["ntm_eps"] * m_high, 1),
@@ -645,6 +672,7 @@ def build_valuation_payload(
                 "cape_12": _rlist(sub["cape_12"], 2),
                 "cape_24": _rlist(sub["cape_24"], 2),
                 "ntm_yoy": _rlist(sub["ntm_yoy"], 1),
+                "ltm_yoy": _rlist(sub["ltm_yoy"], 1),
             },
         }
 
