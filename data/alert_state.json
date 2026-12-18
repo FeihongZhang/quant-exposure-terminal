@@ -1,7 +1,7 @@
 {
-  "last_checked_date": "2026-12-17",
-  "last_alert_date": "2026-12-17",
-  "last_alert_fingerprint": "64ef938ba2581932",
+  "last_checked_date": "2026-12-18",
+  "last_alert_date": "2026-12-18",
+  "last_alert_fingerprint": "8cedd22425213982",
   "last_heartbeat_week": null,
   "recent_alerts": [
     {
@@ -96,6 +96,18 @@
         {
           "level": "P1",
           "code": "vix_radar_warn_to_normal",
+          "title": "VIX 期限结构雷达变灯"
+        }
+      ]
+    },
+    {
+      "date": "2026-12-18",
+      "highest_level": "P1",
+      "fingerprint": "8cedd22425213982",
+      "events": [
+        {
+          "level": "P1",
+          "code": "vix_radar_normal_to_ok",
           "title": "VIX 期限结构雷达变灯"
         }
       ]
