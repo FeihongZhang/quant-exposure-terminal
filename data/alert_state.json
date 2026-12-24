@@ -1,7 +1,7 @@
 {
-  "last_checked_date": "2026-12-23",
-  "last_alert_date": "2026-12-23",
-  "last_alert_fingerprint": "3460886c98f72844",
+  "last_checked_date": "2026-12-24",
+  "last_alert_date": "2026-12-24",
+  "last_alert_fingerprint": "a8ce15a04f36b929",
   "last_heartbeat_week": null,
   "recent_alerts": [
     {
@@ -148,6 +148,23 @@
           "level": "P1",
           "code": "vix_radar_ok_to_normal",
           "title": "VIX 期限结构雷达变灯"
+        },
+        {
+          "level": "P2",
+          "code": "buffer_proximity",
+          "title": "逼近 15% 调仓缓冲线"
+        }
+      ]
+    },
+    {
+      "date": "2026-12-24",
+      "highest_level": "P0",
+      "fingerprint": "a8ce15a04f36b929",
+      "events": [
+        {
+          "level": "P0",
+          "code": "gross_shift_5d",
+          "title": "目标杠杆 5 日累计大幅调整"
         },
         {
           "level": "P2",
