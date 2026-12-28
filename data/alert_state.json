@@ -1,7 +1,7 @@
 {
-  "last_checked_date": "2026-12-24",
-  "last_alert_date": "2026-12-24",
-  "last_alert_fingerprint": "a8ce15a04f36b929",
+  "last_checked_date": "2026-12-28",
+  "last_alert_date": "2026-12-28",
+  "last_alert_fingerprint": "76b789ddbe10bb66",
   "last_heartbeat_week": null,
   "recent_alerts": [
     {
@@ -160,6 +160,23 @@
       "date": "2026-12-24",
       "highest_level": "P0",
       "fingerprint": "a8ce15a04f36b929",
+      "events": [
+        {
+          "level": "P0",
+          "code": "gross_shift_5d",
+          "title": "目标杠杆 5 日累计大幅调整"
+        },
+        {
+          "level": "P2",
+          "code": "buffer_proximity",
+          "title": "逼近 15% 调仓缓冲线"
+        }
+      ]
+    },
+    {
+      "date": "2026-12-28",
+      "highest_level": "P0",
+      "fingerprint": "76b789ddbe10bb66",
       "events": [
         {
           "level": "P0",
